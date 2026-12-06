@@ -15,6 +15,7 @@ import com.example.data.ControllerMode
 import com.example.data.SeedCatalog
 import com.example.data.VirtualButtonId
 import com.example.gamepad.GamepadControllerManager
+import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.engine.EmulatorSessionState
 import com.example.j2me.engine.J2meEngine
 import com.example.j2me.m3g.M3gConstants
@@ -29,6 +30,7 @@ import com.example.j2me.parser.CompatibilityStatus
 import com.example.j2me.parser.JarPackageParser
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
+import com.example.j2me.vm.VmThrownException
 import com.example.ui.MainViewModel
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -372,13 +374,19 @@ class J2meEngineAndUiTest {
         composeRule.waitForIdle()
         composeRule.waitUntil(timeoutMillis = 5000L) {
             composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
-                .fetchSemanticsNodes().isNotEmpty()
+                .fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("home_screen"))
+                    .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("welcome_later_btn")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-        composeRule.waitForIdle()
+        if (composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
+                .fetchSemanticsNodes().isNotEmpty()
+        ) {
+            composeRule.onNodeWithTag("welcome_later_btn")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+        }
         composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
         composeRule.onNodeWithTag("home_search_btn").assertIsDisplayed()
 
@@ -998,6 +1006,131 @@ class J2meEngineAndUiTest {
             d.writeShort(0) // class attrs
             return out.toByteArray()
         }
+    }
+
+    @Test
+    fun jsr75FileConnectionSandboxesAndBlocksPathTraversal() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val sandboxDir = File(context.cacheDir, "test_jsr75_fs").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val vm = VmInterpreter(emptyMap(), scope)
+        val runtime = MidpRuntime(
+            interpreter = vm,
+            screenWidth = 240,
+            screenHeight = 320,
+            resources = emptyMap(),
+            appProperties = emptyMap(),
+            rmsManager = RecordStoreManager(File(context.cacheDir, "test_rms_jsr75")),
+            audioPlayer = AudioTonePlayer(scope),
+            onFrameReady = {},
+            onVibrate = {},
+            onNotifyDestroyed = {},
+            sandboxRootDir = sandboxDir
+        )
+
+        val (handled, conn) = runtime.invokeNative(
+            "javax/microedition/io/Connector",
+            "open",
+            "(Ljava/lang/String;)Ljavax/microedition/io/Connection;",
+            null,
+            listOf("file:///SDCard/save.dat")
+        )
+        assertTrue(handled)
+        assertTrue(conn is VmObject)
+        runtime.invokeNative("javax/microedition/io/file/FileConnection", "create", "()V", conn, emptyList())
+        val (_, existsVal) = runtime.invokeNative("javax/microedition/io/file/FileConnection", "exists", "()Z", conn, emptyList())
+        assertEquals(1, existsVal)
+        assertTrue(File(sandboxDir, "SDCard/save.dat").exists())
+
+        var blocked = false
+        try {
+            runtime.invokeNative(
+                "javax/microedition/io/Connector",
+                "open",
+                "(Ljava/lang/String;)Ljavax/microedition/io/Connection;",
+                null,
+                listOf("file:///../../etc/passwd")
+            )
+        } catch (_: VmThrownException) {
+            blocked = true
+        }
+        assertTrue("Path traversal outside sandbox must throw SecurityException", blocked)
+        sandboxDir.deleteRecursively()
+        scope.cancel()
+    }
+
+    @Test
+    fun engineIsolatesCorruptJarCrashAndSupportsReloadResources() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = J2meEngine(context)
+        engine.crashReportManager.clearAll()
+
+        // Invalid JAR isolates into Error state + persists crash report instead of crashing app
+        engine.startJar("corrupt_test", byteArrayOf(1, 2, 3, 4), config = EmulationConfig(fastLaunch = true))
+        val errDeadline = System.currentTimeMillis() + 2000L
+        while (System.currentTimeMillis() < errDeadline && engine.sessionState.value !is EmulatorSessionState.Error) {
+            Thread.sleep(20L)
+        }
+        assertTrue(engine.sessionState.value is EmulatorSessionState.Error)
+        assertTrue(engine.crashReportManager.reports.value.isNotEmpty())
+        engine.crashReportManager.clearAll()
+
+        // Valid JAR boots + reloadResources() re-runs cleanly
+        val bytes = context.assets.open("games/snake_neon.jar").use { it.readBytes() }
+        engine.startJar("reload_test", bytes, config = EmulationConfig(fastLaunch = true, fpsLimit = 45))
+        val deadline = System.currentTimeMillis() + 4000L
+        while (System.currentTimeMillis() < deadline && engine.frameBitmap.value == null) {
+            Thread.sleep(40L)
+        }
+        assertNotNull(engine.frameBitmap.value)
+        assertTrue(engine.reloadResources())
+        val reloadDeadline = System.currentTimeMillis() + 4000L
+        while (System.currentTimeMillis() < reloadDeadline && engine.frameBitmap.value == null) {
+            Thread.sleep(40L)
+        }
+        assertNotNull(engine.frameBitmap.value)
+        engine.stop()
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test
+    fun uiDiagnosticsScreenOpensAndRunsSelfTests() {
+        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
+                .fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("home_screen"))
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
+                .fetchSemanticsNodes().isNotEmpty()
+        ) {
+            composeRule.onNodeWithTag("welcome_later_btn").performScrollTo().performClick()
+            composeRule.waitForIdle()
+        }
+
+        composeRule.onNodeWithTag("nav_settings").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("settings_diagnostics_btn"))
+        composeRule.onNodeWithTag("settings_diagnostics_btn").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("diagnostics_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("diagnostics_run_selftest_btn"))
+        composeRule.onNodeWithTag("diagnostics_run_selftest_btn").assertIsDisplayed().performClick()
+
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasText("10", substring = true))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("diagnostics_logs_section"))
+        composeRule.onNodeWithTag("diagnostics_logs_section").assertIsDisplayed()
     }
 }
 

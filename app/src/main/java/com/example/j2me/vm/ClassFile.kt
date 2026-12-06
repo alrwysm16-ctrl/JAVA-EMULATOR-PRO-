@@ -2,6 +2,7 @@ package com.example.j2me.vm
 
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.util.Collections
 
 sealed interface CpEntry {
     data class Utf8(val value: String) : CpEntry
@@ -18,6 +19,16 @@ sealed interface CpEntry {
     data class DynamicRef(val bootstrapMethodAttrIndex: Int, val nameAndTypeIndex: Int) : CpEntry
     data object EmptySlot : CpEntry
 }
+
+data class ResolvedMemberRef(
+    val owner: String,
+    val name: String,
+    val descriptor: String,
+    val paramCount: Int,
+    val paramSlotTypes: CharArray,
+    val returnType: Char,
+    val scopedFieldKey: String
+)
 
 data class ExceptionHandler(
     val startPc: Int,
@@ -48,6 +59,7 @@ data class MethodInfo(
     val isSynchronized: Boolean get() = (accessFlags and 0x0020) != 0
     val isNative: Boolean get() = (accessFlags and 0x0100) != 0
     val isAbstract: Boolean get() = (accessFlags and 0x0400) != 0
+    val paramSlotTypes: CharArray = DescriptorParser.parse(descriptor).slotTypes
 }
 
 class ClassFile(
@@ -61,11 +73,18 @@ class ClassFile(
     val fields: List<FieldInfo>,
     val methods: List<MethodInfo>
 ) {
-    val staticFields = hashMapOf<String, Any?>()
+    val staticFields: MutableMap<String, Any?> = Collections.synchronizedMap(HashMap())
+    val clinitLock = Any()
     @Volatile var clinitExecuted = false
+    @Volatile var clinitInProgress = false
 
     private val methodLookup: Map<String, MethodInfo> = methods.associateBy { "${it.name}:${it.descriptor}" }
     private val fieldLookup: Map<String, FieldInfo> = fields.associateBy { it.name }
+
+    // Hot-path constant pool resolution caches to avoid repeated Triple/String allocations
+    private val resolvedClassNames = arrayOfNulls<String>(constantPool.size)
+    private val resolvedMembers = arrayOfNulls<ResolvedMemberRef>(constantPool.size)
+    private val resolvedStrings = arrayOfNulls<String>(constantPool.size)
 
     val referencedClasses: Set<String> by lazy {
         val set = linkedSetOf<String>()
@@ -82,18 +101,47 @@ class ClassFile(
         ?: error("Invalid UTF-8 constant pool index $index in $thisClass")
 
     fun getClassName(index: Int): String {
+        resolvedClassNames.getOrNull(index)?.let { return it }
         val ref = constantPool.getOrNull(index) as? CpEntry.ClassRef
             ?: error("Invalid ClassRef at index $index in $thisClass")
-        return getUtf8(ref.nameIndex)
+        val name = getUtf8(ref.nameIndex)
+        if (index in resolvedClassNames.indices) resolvedClassNames[index] = name
+        return name
+    }
+
+    fun getStringCached(index: Int, stringIndex: Int): String {
+        resolvedStrings.getOrNull(index)?.let { return it }
+        val s = getUtf8(stringIndex)
+        if (index in resolvedStrings.indices) resolvedStrings[index] = s
+        return s
     }
 
     fun getMemberRef(index: Int): Triple<String, String, String> {
+        val m = getMemberRefFast(index)
+        return Triple(m.owner, m.name, m.descriptor)
+    }
+
+    fun getMemberRefFast(index: Int): ResolvedMemberRef {
+        resolvedMembers.getOrNull(index)?.let { return it }
         val ref = constantPool.getOrNull(index) as? CpEntry.MemberRef
             ?: error("Invalid MemberRef at index $index in $thisClass")
         val owner = getClassName(ref.classIndex)
         val nat = constantPool.getOrNull(ref.nameAndTypeIndex) as? CpEntry.NameAndType
             ?: error("Invalid NameAndType at ${ref.nameAndTypeIndex}")
-        return Triple(owner, getUtf8(nat.nameIndex), getUtf8(nat.descriptorIndex))
+        val name = getUtf8(nat.nameIndex)
+        val desc = getUtf8(nat.descriptorIndex)
+        val parsed = DescriptorParser.parse(desc)
+        val resolved = ResolvedMemberRef(
+            owner = owner,
+            name = name,
+            descriptor = desc,
+            paramCount = parsed.paramCount,
+            paramSlotTypes = parsed.slotTypes,
+            returnType = parsed.returnType,
+            scopedFieldKey = "$owner#$name"
+        )
+        if (index in resolvedMembers.indices) resolvedMembers[index] = resolved
+        return resolved
     }
 
     fun findMethod(name: String, descriptor: String): MethodInfo? =
@@ -240,7 +288,6 @@ class ClassFile(
             val utflen = dis.readUnsignedShort()
             val raw = ByteArray(utflen)
             dis.readFully(raw)
-            // Fast path: standard DataInputStream MUTF-8 decoding; fallback to UTF-8 if obfuscated bytes appear
             return runCatching {
                 val prefixed = ByteArray(utflen + 2)
                 prefixed[0] = ((utflen ushr 8) and 0xFF).toByte()

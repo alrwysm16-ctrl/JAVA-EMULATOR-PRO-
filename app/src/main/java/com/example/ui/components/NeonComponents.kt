@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -323,12 +325,14 @@ fun DetailedGameCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(6.dp))
-                Row(
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     AssistBadge(text = catLabel, color = Color(game.accentColorHex))
                     AssistBadge(text = game.resolutionText, color = CyberCyan)
+                    AssistBadge(text = game.midpProfile, color = NeonEmerald)
                     AssistBadge(text = "${sizeKb.toInt()} KB", color = MaterialTheme.colorScheme.primary)
                 }
                 Spacer(Modifier.height(8.dp))

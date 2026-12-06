@@ -79,6 +79,11 @@ fun MainAppShell(
     val compatReports by viewModel.compatibilityReports.collectAsStateWithLifecycle()
     val inspectedCompat by viewModel.inspectedCompatibilityItem.collectAsStateWithLifecycle()
     val isScanningCompat by viewModel.isScanningCompatibility.collectAsStateWithLifecycle()
+    val crashReports by viewModel.crashReports.collectAsStateWithLifecycle()
+    val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
+    val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
+    val selfTestResults by viewModel.selfTestResults.collectAsStateWithLifecycle()
+    val isRunningSelfTests by viewModel.isRunningSelfTests.collectAsStateWithLifecycle()
 
     val isArabic = settings.language == AppLanguage.AR
     val strings = remember(settings.language) { AppStrings.forLanguage(settings.language) }
@@ -100,6 +105,7 @@ fun MainAppShell(
 
     var infoGame by remember { mutableStateOf<GameEntity?>(null) }
     var coverTargetGameId by remember { mutableStateOf<String?>(null) }
+    var reimportTargetGameId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(initialIncomingUri) {
         if (initialIncomingUri != null) {
@@ -145,6 +151,13 @@ fun MainAppShell(
     val inspectCompatJarLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.inspectExternalJarCompatibility(uri)
     }
+    val reimportJarLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val gid = reimportTargetGameId
+        if (uri != null && gid != null) {
+            viewModel.reimportGameJar(gid, uri)
+        }
+        reimportTargetGameId = null
+    }
 
     fun navigateTo(route: String) {
         scope.launch { drawerState.close() }
@@ -170,6 +183,7 @@ fun MainAppShell(
             DrawerNavItem("history", strings.playHistory, Icons.Filled.History),
             DrawerNavItem("file_manager", strings.fileManager, Icons.Filled.Storage),
             DrawerNavItem("compatibility_checker", strings.compatibilityChecker, Icons.Filled.VerifiedUser),
+            DrawerNavItem("diagnostics", strings.diagnostics, Icons.Filled.MonitorHeart),
             DrawerNavItem("settings", strings.emulatorSettings, Icons.Filled.Settings),
             DrawerNavItem("gamepad_settings", strings.gamepadSettings, Icons.Filled.Gamepad),
             DrawerNavItem("customize_controls?profile=global", strings.customizeControls, Icons.Filled.Tune),
@@ -354,6 +368,10 @@ fun MainAppShell(
                                                 onChangeCover = { g ->
                                                     coverTargetGameId = g.id
                                                     pickCoverLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                                },
+                                                onReimportJar = { g ->
+                                                    reimportTargetGameId = g.id
+                                                    reimportJarLauncher.launch(arrayOf("*/*"))
                                                 }
                                             )
                                         }
@@ -409,6 +427,10 @@ fun MainAppShell(
                                                 onChangeCover = { g ->
                                                     coverTargetGameId = g.id
                                                     pickCoverLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                                },
+                                                onReimportJar = { g ->
+                                                    reimportTargetGameId = g.id
+                                                    reimportJarLauncher.launch(arrayOf("*/*"))
                                                 }
                                             )
                                         }
@@ -488,6 +510,24 @@ fun MainAppShell(
                                                 onRescanLibrary = viewModel::scanLibraryCompatibility,
                                                 onInspectExternalJar = { inspectCompatJarLauncher.launch(arrayOf("*/*")) },
                                                 onPlayGame = ::playAndOpenPlayer
+                                            )
+                                        }
+
+                                        composable("diagnostics") {
+                                            DiagnosticsScreen(
+                                                strings = strings,
+                                                snapshot = diagnosticsSnapshot,
+                                                gamepadState = gamepadState,
+                                                crashReports = crashReports,
+                                                logs = diagnosticLogs,
+                                                selfTestResults = selfTestResults,
+                                                isRunningSelfTests = isRunningSelfTests,
+                                                onBack = { navController.popBackStack() },
+                                                onRefresh = viewModel::refreshDiagnosticsSnapshot,
+                                                onRunSelfTests = viewModel::runSelfTests,
+                                                onDeleteCrashReport = viewModel::deleteCrashReport,
+                                                onClearCrashReports = viewModel::clearCrashReports,
+                                                onClearLogs = viewModel::clearDiagnosticLogs
                                             )
                                         }
 
@@ -638,7 +678,7 @@ private fun NeonBottomNavigationBar(
     screenWidth: androidx.compose.ui.unit.Dp,
     onNavigate: (String) -> Unit
 ) {
-    val itemMinWidth = (screenWidth / 6f).coerceAtLeast(80.dp)
+    val itemMinWidth = (screenWidth / 6f).coerceAtLeast(88.dp)
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -661,7 +701,7 @@ private fun NeonBottomNavigationBar(
                 Column(
                     modifier = Modifier
                         .widthIn(min = itemMinWidth)
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 56.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(
                             if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
@@ -684,16 +724,17 @@ private fun NeonBottomNavigationBar(
                         imageVector = item.icon,
                         contentDescription = item.label,
                         tint = itemColor,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = item.label,
                         color = if (selected) MaterialTheme.colorScheme.onSurface else itemColor,
                         fontSize = 11.sp,
+                        lineHeight = 13.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
+                        softWrap = true,
                         textAlign = TextAlign.Center
                     )
                 }

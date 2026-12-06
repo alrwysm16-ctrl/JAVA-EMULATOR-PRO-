@@ -11,6 +11,8 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.midp.MidpGraphics
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -361,9 +363,18 @@ private class M3gEglRenderer {
     private var programId: Int = 0
     private val texCache = WeakHashMap<M3gImage2D, Pair<Int, Int>>() // image -> (glTexId, version)
 
-    private var readbackBitmap: Bitmap? = null
     private var readbackPixels: IntArray = IntArray(0)
     private var readbackByteBuf: ByteBuffer? = null
+    private var readbackRowTmp: ByteArray = ByteArray(0)
+
+    // Persistent direct scratch buffers (resized only on growth -> zero per-frame native heap churn)
+    private var scratchPosBuf: FloatBuffer? = null
+    private var scratchNormBuf: FloatBuffer? = null
+    private var scratchColBuf: FloatBuffer? = null
+    private var scratchTcBuf: FloatBuffer? = null
+    private var scratchIdxBuf: ShortBuffer? = null
+    private var scratchQuadPosBuf: FloatBuffer? = null
+    private var scratchQuadTcBuf: FloatBuffer? = null
 
     private var softwareFallback: M3gSoftwareRasterizer? = null
 
@@ -372,14 +383,20 @@ private class M3gEglRenderer {
             ensureSoftware(w, h, existingBitmap, depthEnabled)
             return
         }
-        val ok = glExecutor.submit(Callable {
-            ensureGlInitialized(w, h)
-        }).get()
+        val ok = try {
+            glExecutor.submit(Callable {
+                ensureGlInitialized(w, h)
+            }).get()
+        } catch (t: Throwable) {
+            DiagnosticsLogger.log("M3G", "EGL init failed, falling back to software rasterizer: ${t.message}", DiagnosticLogLevel.WARN)
+            false
+        }
         if (!ok) {
             eglUnavailable = true
+            DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "Software Z-Buffer Rasterizer") }
             ensureSoftware(w, h, existingBitmap, depthEnabled)
-        } else if (existingBitmap != null && existingBitmap.width == w && existingBitmap.height == h) {
-            // Prepare readback buffer cleanly; 2D underlays handled if background clear is off
+        } else {
+            DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "OpenGL ES 2.0 (EGL Pbuffer)") }
             ensureReadbackBuffers(w, h)
         }
     }
@@ -395,30 +412,37 @@ private class M3gEglRenderer {
             softwareFallback?.clear(bg, depthEnabled)
             return
         }
-        glExecutor.submit {
-            val clearColor = bg?.colorClearEnable ?: true
-            val clearDepth = (bg?.depthClearEnable ?: true) && depthEnabled
-            var mask = 0
-            if (clearColor) {
-                val argb = bg?.color ?: 0x00000000
-                val a = ((argb ushr 24) and 0xFF) / 255f
-                val r = ((argb ushr 16) and 0xFF) / 255f
-                val g = ((argb ushr 8) and 0xFF) / 255f
-                val b = (argb and 0xFF) / 255f
-                GLES20.glClearColor(r, g, b, a)
-                mask = mask or GLES20.GL_COLOR_BUFFER_BIT
-            }
-            if (clearDepth) {
-                GLES20.glDepthMask(true)
-                GLES20.glClearDepthf(1f)
-                mask = mask or GLES20.GL_DEPTH_BUFFER_BIT
-            }
-            if (mask != 0) GLES20.glClear(mask)
-            val bgImg = bg?.image
-            if (bgImg != null && clearColor) {
-                drawBackgroundQuadGl(bgImg, w, h)
-            }
-        }.get()
+        try {
+            glExecutor.submit {
+                val clearColor = bg?.colorClearEnable ?: true
+                val clearDepth = (bg?.depthClearEnable ?: true) && depthEnabled
+                var mask = 0
+                if (clearColor) {
+                    val argb = bg?.color ?: 0x00000000
+                    val a = ((argb ushr 24) and 0xFF) / 255f
+                    val r = ((argb ushr 16) and 0xFF) / 255f
+                    val g = ((argb ushr 8) and 0xFF) / 255f
+                    val b = (argb and 0xFF) / 255f
+                    GLES20.glClearColor(r, g, b, a)
+                    mask = mask or GLES20.GL_COLOR_BUFFER_BIT
+                }
+                if (clearDepth) {
+                    GLES20.glDepthMask(true)
+                    GLES20.glClearDepthf(1f)
+                    mask = mask or GLES20.GL_DEPTH_BUFFER_BIT
+                }
+                if (mask != 0) GLES20.glClear(mask)
+                val bgImg = bg?.image
+                if (bgImg != null && clearColor) {
+                    drawBackgroundQuadGl(bgImg, w, h)
+                }
+            }.get()
+        } catch (t: Throwable) {
+            DiagnosticsLogger.log("M3G", "EGL clear fallback: ${t.message}", DiagnosticLogLevel.WARN)
+            eglUnavailable = true
+            ensureSoftware(w, h, null, depthEnabled)
+            softwareFallback?.clear(bg, depthEnabled)
+        }
     }
 
     fun drawMeshSubmesh(
@@ -434,49 +458,63 @@ private class M3gEglRenderer {
             softwareFallback?.drawMeshSubmesh(item, viewMatrix, projMatrix, lights, depthBufferEnabled)
             return
         }
-        glExecutor.submit {
-            renderSubmeshGl(item, viewMatrix, projMatrix, lights, depthBufferEnabled, viewportW, viewportH)
-        }.get()
+        try {
+            glExecutor.submit {
+                renderSubmeshGl(item, viewMatrix, projMatrix, lights, depthBufferEnabled, viewportW, viewportH)
+            }.get()
+        } catch (t: Throwable) {
+            DiagnosticsLogger.log("M3G", "EGL submesh fallback: ${t.message}", DiagnosticLogLevel.WARN)
+            eglUnavailable = true
+            ensureSoftware(viewportW, viewportH, null, depthBufferEnabled)
+            softwareFallback?.drawMeshSubmesh(item, viewMatrix, projMatrix, lights, depthBufferEnabled)
+        }
     }
 
     fun finishFramePixels(w: Int, h: Int): IntArray? {
         if (eglUnavailable) {
             return softwareFallback?.finishPixels()
         }
-        return glExecutor.submit(Callable {
-            ensureReadbackBuffers(w, h)
-            val buf = readbackByteBuf ?: return@Callable null
-            buf.rewind()
-            GLES20.glFinish()
-            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-            buf.rewind()
-            // Flip vertically (OpenGL origin bottom-left -> Android Bitmap top-left)
-            val px = readbackPixels
-            val rowStride = w * 4
-            val rowTmp = ByteArray(rowStride)
-            for (y in 0 until h) {
-                buf.position((h - 1 - y) * rowStride)
-                buf.get(rowTmp, 0, rowStride)
-                val outRow = y * w
-                for (x in 0 until w) {
-                    val o = x * 4
-                    val r = rowTmp[o].toInt() and 0xFF
-                    val g = rowTmp[o + 1].toInt() and 0xFF
-                    val b = rowTmp[o + 2].toInt() and 0xFF
-                    val a = rowTmp[o + 3].toInt() and 0xFF
-                    px[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        return try {
+            glExecutor.submit(Callable {
+                ensureReadbackBuffers(w, h)
+                val buf = readbackByteBuf ?: return@Callable null
+                buf.rewind()
+                GLES20.glFinish()
+                GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+                buf.rewind()
+                val px = readbackPixels
+                val rowStride = w * 4
+                if (readbackRowTmp.size < rowStride) {
+                    readbackRowTmp = ByteArray(rowStride)
                 }
-            }
-            px
-        }).get()
+                val rowTmp = readbackRowTmp
+                for (y in 0 until h) {
+                    buf.position((h - 1 - y) * rowStride)
+                    buf.get(rowTmp, 0, rowStride)
+                    val outRow = y * w
+                    for (x in 0 until w) {
+                        val o = x * 4
+                        val r = rowTmp[o].toInt() and 0xFF
+                        val g = rowTmp[o + 1].toInt() and 0xFF
+                        val b = rowTmp[o + 2].toInt() and 0xFF
+                        val a = rowTmp[o + 3].toInt() and 0xFF
+                        px[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+                px
+            }).get()
+        } catch (t: Throwable) {
+            DiagnosticsLogger.log("M3G", "EGL readPixels fallback: ${t.message}", DiagnosticLogLevel.WARN)
+            eglUnavailable = true
+            softwareFallback?.finishPixels()
+        }
     }
 
     private fun ensureReadbackBuffers(w: Int, h: Int) {
-        if (readbackBitmap?.width != w || readbackBitmap?.height != h) {
-            readbackBitmap?.recycle()
-            readbackBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            readbackPixels = IntArray(w * h)
-            readbackByteBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        val needed = w * h
+        if (readbackPixels.size != needed || readbackByteBuf == null) {
+            readbackPixels = IntArray(needed)
+            readbackByteBuf = ByteBuffer.allocateDirect(needed * 4).order(ByteOrder.nativeOrder())
         }
     }
 
@@ -616,9 +654,9 @@ private class M3gEglRenderer {
             GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
         }
 
-        // Vertex attributes: Position, Normal, Color, TexCoord0
+        // Vertex attributes: Position, Normal, Color, TexCoord0 (using persistent scratch buffers)
         val vCount = vb.vertexCount.coerceAtLeast(1)
-        val posBuf = allocFloatBuffer(vCount * 3)
+        val posBuf = obtainPosBuffer(vCount * 3)
         val scale = vb.positionScale
         val bx = vb.positionBias[0]; val by = vb.positionBias[1]; val bz = vb.positionBias[2]
         for (v in 0 until vCount) {
@@ -633,9 +671,8 @@ private class M3gEglRenderer {
 
         val normArr = vb.normals
         val aNorm = GLES20.glGetAttribLocation(programId, "aNormal")
-        var normBuf: FloatBuffer? = null
         if (normArr != null) {
-            normBuf = allocFloatBuffer(vCount * 3)
+            val normBuf = obtainNormBuffer(vCount * 3)
             for (v in 0 until vCount) {
                 val nx = normArr.getRawFloat(v, 0)
                 val ny = normArr.getRawFloat(v, 1)
@@ -654,7 +691,7 @@ private class M3gEglRenderer {
         val colArr = vb.colors
         val aCol = GLES20.glGetAttribLocation(programId, "aColor")
         if (colArr != null) {
-            val cb = allocFloatBuffer(vCount * 4)
+            val cb = obtainColBuffer(vCount * 4)
             for (v in 0 until vCount) {
                 cb.put(colArr.getUnsignedByte(v, 0) / 255f)
                 cb.put(colArr.getUnsignedByte(v, 1) / 255f)
@@ -680,7 +717,7 @@ private class M3gEglRenderer {
         val tcArr = vb.texCoords[0]
         val aTc = GLES20.glGetAttribLocation(programId, "aTexCoord")
         if (tex0 != null && tcArr != null) {
-            val tcb = allocFloatBuffer(vCount * 2)
+            val tcb = obtainTcBuffer(vCount * 2)
             val ts = vb.texCoordScales[0]
             val tbx = vb.texCoordBiases[0][0]
             val tby = vb.texCoordBiases[0][1]
@@ -754,10 +791,8 @@ private class M3gEglRenderer {
             GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uFogMode"), 0)
         }
 
-        // Index buffer -> glDrawElements
-        val idxBuf = ByteBuffer.allocateDirect(triIndices.size * 2)
-            .order(ByteOrder.nativeOrder())
-            .asShortBuffer()
+        // Index buffer -> glDrawElements (reusing persistent direct ShortBuffer)
+        val idxBuf = obtainIdxBuffer(triIndices.size)
         for (idx in triIndices) idxBuf.put(idx.toShort())
         idxBuf.flip()
 
@@ -785,11 +820,13 @@ private class M3gEglRenderer {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, getOrUploadTexture(tex))
 
-        val quadPos = allocFloatBuffer(12).apply {
+        val quadPos = (scratchQuadPosBuf ?: allocFloatBuffer(12).also { scratchQuadPosBuf = it }).apply {
+            clear()
             put(floatArrayOf(-1f, -1f, 0.999f, 1f, -1f, 0.999f, -1f, 1f, 0.999f, 1f, 1f, 0.999f))
             flip()
         }
-        val quadTc = allocFloatBuffer(8).apply {
+        val quadTc = (scratchQuadTcBuf ?: allocFloatBuffer(8).also { scratchQuadTcBuf = it }).apply {
+            clear()
             put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
             flip()
         }
@@ -856,6 +893,41 @@ private class M3gEglRenderer {
             (argb and 0xFF) / 255f,
             ((argb ushr 24) and 0xFF) / 255f
         )
+    }
+
+    private fun obtainPosBuffer(floats: Int): FloatBuffer {
+        val cur = scratchPosBuf
+        val buf = if (cur != null && cur.capacity() >= floats) cur else allocFloatBuffer(maxOf(floats, 512)).also { scratchPosBuf = it }
+        buf.clear()
+        return buf
+    }
+
+    private fun obtainNormBuffer(floats: Int): FloatBuffer {
+        val cur = scratchNormBuf
+        val buf = if (cur != null && cur.capacity() >= floats) cur else allocFloatBuffer(maxOf(floats, 512)).also { scratchNormBuf = it }
+        buf.clear()
+        return buf
+    }
+
+    private fun obtainColBuffer(floats: Int): FloatBuffer {
+        val cur = scratchColBuf
+        val buf = if (cur != null && cur.capacity() >= floats) cur else allocFloatBuffer(maxOf(floats, 512)).also { scratchColBuf = it }
+        buf.clear()
+        return buf
+    }
+
+    private fun obtainTcBuffer(floats: Int): FloatBuffer {
+        val cur = scratchTcBuf
+        val buf = if (cur != null && cur.capacity() >= floats) cur else allocFloatBuffer(maxOf(floats, 512)).also { scratchTcBuf = it }
+        buf.clear()
+        return buf
+    }
+
+    private fun obtainIdxBuffer(shorts: Int): ShortBuffer {
+        val cur = scratchIdxBuf
+        val buf = if (cur != null && cur.capacity() >= shorts) cur else ByteBuffer.allocateDirect(maxOf(shorts, 512) * 2).order(ByteOrder.nativeOrder()).asShortBuffer().also { scratchIdxBuf = it }
+        buf.clear()
+        return buf
     }
 
     private fun allocFloatBuffer(floats: Int): FloatBuffer =
@@ -992,8 +1064,14 @@ private class M3gEglRenderer {
                     eglDisplay = null
                 }.get()
             }
-            readbackBitmap?.recycle()
-            readbackBitmap = null
+            readbackByteBuf = null
+            scratchPosBuf = null
+            scratchNormBuf = null
+            scratchColBuf = null
+            scratchTcBuf = null
+            scratchIdxBuf = null
+            scratchQuadPosBuf = null
+            scratchQuadTcBuf = null
             softwareFallback?.release()
             glExecutor.shutdownNow()
         }

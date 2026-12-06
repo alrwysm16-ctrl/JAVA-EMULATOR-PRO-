@@ -2,19 +2,22 @@ package com.example.j2me.midp
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.m3g.M3gNativeBridge
 import com.example.j2me.vm.VmArray
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
 import com.example.j2me.vm.VmStoppedException
 import com.example.j2me.vm.VmThrownException
-import kotlinx.coroutines.delay
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -23,6 +26,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Random
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
 private open class GameLayerState(
@@ -116,7 +120,10 @@ class MidpRuntime(
     val audioPlayer: AudioTonePlayer,
     val onFrameReady: (Bitmap) -> Unit,
     val onVibrate: (Int) -> Unit,
-    val onNotifyDestroyed: () -> Unit
+    val onNotifyDestroyed: () -> Unit,
+    val emulationConfig: EmulationConfig = EmulationConfig(),
+    val resolvedPlatformProp: String = "NokiaN95/35.0.002",
+    val sandboxRootDir: File? = null
 ) {
     @Volatile
     var currentDisplayable: VmObject? = null
@@ -127,7 +134,14 @@ class MidpRuntime(
     @Volatile
     var hasDrawnContent: Boolean = false
 
-    private val screenBitmap: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
+    @Volatile
+    private var isReleased: Boolean = false
+
+    private val frontBufferA: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
+    private val frontBufferB: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
+    private val canvasA = android.graphics.Canvas(frontBufferA)
+    private val canvasB = android.graphics.Canvas(frontBufferB)
+    private var emitBufferA = true
     private val offscreenBitmap: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
     private val frameLock = Any()
 
@@ -149,12 +163,41 @@ class MidpRuntime(
         else -> null
     }
 
-    private fun lookupResource(rawPath: String): ByteArray? {
+    private fun lookupResource(rawPath: String, callerClassName: String? = null): ByteArray? {
         val clean = rawPath.trimStart('/')
-        return resources[rawPath]
-            ?: resources[clean]
-            ?: resources["/$clean"]
-            ?: resources.entries.firstOrNull { it.key.equals(clean, ignoreCase = true) || it.key.equals("/$clean", ignoreCase = true) }?.value
+        resources[rawPath]?.let { return it }
+        resources[clean]?.let { return it }
+        resources["/$clean"]?.let { return it }
+        if (!rawPath.startsWith("/") && !callerClassName.isNullOrBlank()) {
+            val pkg = callerClassName.substringBeforeLast('/', "").trim('/')
+            if (pkg.isNotEmpty()) {
+                val rel = "$pkg/$clean"
+                resources[rel]?.let { return it }
+                resources["/$rel"]?.let { return it }
+            }
+        }
+        return resources.entries.firstOrNull {
+            it.key.equals(clean, ignoreCase = true) || it.key.equals("/$clean", ignoreCase = true)
+        }?.value
+    }
+
+    private fun emitFrame(src: Bitmap) {
+        if (isReleased || src.isRecycled) return
+        val nextFrame: Bitmap
+        synchronized(frameLock) {
+            if (isReleased) return
+            if (emitBufferA) {
+                if (frontBufferA.isRecycled) return
+                canvasA.drawBitmap(src, 0f, 0f, null)
+                nextFrame = frontBufferA
+            } else {
+                if (frontBufferB.isRecycled) return
+                canvasB.drawBitmap(src, 0f, 0f, null)
+                nextFrame = frontBufferB
+            }
+            emitBufferA = !emitBufferA
+        }
+        onFrameReady(nextFrame)
     }
 
     fun resolveBuiltInStaticField(owner: String, fieldName: String): Any? {
@@ -162,6 +205,10 @@ class MidpRuntime(
             return m3gBridge.resolveStaticField(owner, fieldName)
         }
         return when (owner) {
+            "java/lang/System" -> when (fieldName) {
+                "out", "err" -> VmObject("java/io/PrintStream")
+                else -> null
+            }
             "javax/microedition/lcdui/Canvas",
             "com/nokia/mid/ui/FullCanvas",
             "javax/microedition/lcdui/game/GameCanvas" -> when (fieldName) {
@@ -170,9 +217,13 @@ class MidpRuntime(
                 "KEY_NUM0" -> 48; "KEY_NUM1" -> 49; "KEY_NUM2" -> 50; "KEY_NUM3" -> 51
                 "KEY_NUM4" -> 52; "KEY_NUM5" -> 53; "KEY_NUM6" -> 54; "KEY_NUM7" -> 55
                 "KEY_NUM8" -> 56; "KEY_NUM9" -> 57; "KEY_STAR" -> 42; "KEY_POUND" -> 35
+                "KEY_SOFTKEY1" -> -6; "KEY_SOFTKEY2" -> -7
+                "KEY_SEND" -> -10; "KEY_END" -> -11
                 "UP_PRESSED" -> (1 shl 1); "DOWN_PRESSED" -> (1 shl 6)
                 "LEFT_PRESSED" -> (1 shl 2); "RIGHT_PRESSED" -> (1 shl 5)
                 "FIRE_PRESSED" -> (1 shl 8)
+                "GAME_A_PRESSED" -> (1 shl 9); "GAME_B_PRESSED" -> (1 shl 10)
+                "GAME_C_PRESSED" -> (1 shl 11); "GAME_D_PRESSED" -> (1 shl 12)
                 else -> null
             }
             "javax/microedition/lcdui/Graphics" -> when (fieldName) {
@@ -181,13 +232,38 @@ class MidpRuntime(
                 "SOLID" -> 0; "DOTTED" -> 1
                 else -> null
             }
+            "javax/microedition/lcdui/Font" -> when (fieldName) {
+                "STYLE_PLAIN" -> 0; "STYLE_BOLD" -> 1; "STYLE_ITALIC" -> 2; "STYLE_UNDERLINED" -> 4
+                "SIZE_MEDIUM" -> 0; "SIZE_SMALL" -> 8; "SIZE_LARGE" -> 16
+                "FACE_SYSTEM" -> 0; "FACE_MONOSPACE" -> 32; "FACE_PROPORTIONAL" -> 64
+                "FONT_STATIC_TEXT" -> 0; "FONT_INPUT_TEXT" -> 1
+                else -> null
+            }
+            "javax/microedition/lcdui/game/Sprite" -> when (fieldName) {
+                "TRANS_NONE" -> 0; "TRANS_MIRROR_ROT180" -> 1; "TRANS_MIRROR" -> 2
+                "TRANS_ROT180" -> 3; "TRANS_MIRROR_ROT270" -> 4; "TRANS_ROT90" -> 5
+                "TRANS_ROT270" -> 6; "TRANS_MIRROR_ROT90" -> 7
+                else -> null
+            }
+            "com/nokia/mid/ui/DirectGraphics" -> when (fieldName) {
+                "TYPE_USHORT_4444_ARGB" -> 4444
+                "TYPE_USHORT_565_RGB" -> 565
+                "TYPE_USHORT_1555_ARGB" -> 555
+                "TYPE_INT_8888_ARGB" -> 8888
+                "FLIP_HORIZONTAL" -> 8192
+                "FLIP_VERTICAL" -> 16384
+                "ROTATE_90" -> 90
+                "ROTATE_180" -> 180
+                "ROTATE_270" -> 270
+                else -> null
+            }
             else -> null
         }
     }
 
-    suspend fun dispatchRepaint() {
+    fun dispatchRepaint() {
         val disp = currentDisplayable ?: return
-        if (interpreter.isStopped) return
+        if (interpreter.isStopped || isReleased || offscreenBitmap.isRecycled) return
         val midpGraphics = MidpGraphics(offscreenBitmap)
         val gObj = VmObject("javax/microedition/lcdui/Graphics", nativeObj = midpGraphics)
         val isCanvas = interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")
@@ -198,22 +274,15 @@ class MidpRuntime(
         }
         if (midpGraphics.hasDrawnAnyContent || !isCanvas) {
             hasDrawnContent = true
-            synchronized(frameLock) {
-                val c = android.graphics.Canvas(screenBitmap)
-                c.drawBitmap(offscreenBitmap, 0f, 0f, null)
-                onFrameReady(screenBitmap.copy(Bitmap.Config.ARGB_8888, false))
-            }
+            emitFrame(offscreenBitmap)
         }
     }
 
     fun flushGameCanvas(canvasObj: VmObject) {
         val g = canvasObj.nativeObj as? MidpGraphics ?: return
+        if (interpreter.isStopped || isReleased) return
         hasDrawnContent = true
-        synchronized(frameLock) {
-            val c = android.graphics.Canvas(screenBitmap)
-            c.drawBitmap(g.bitmap, 0f, 0f, null)
-            onFrameReady(screenBitmap.copy(Bitmap.Config.ARGB_8888, false))
-        }
+        emitFrame(g.bitmap)
     }
 
     private fun renderHighLevelDisplayable(disp: VmObject, g: MidpGraphics) {
@@ -316,7 +385,7 @@ class MidpRuntime(
         }
     }
 
-    private suspend fun dispatchSoftkeyCommandIfNoCanvasHandler(disp: VmObject, keyCode: Int) {
+    private fun dispatchSoftkeyCommandIfNoCanvasHandler(disp: VmObject, keyCode: Int) {
         val listener = disp.fields["_commandListener"] as? VmObject ?: return
         @Suppress("UNCHECKED_CAST")
         val cmds = disp.fields["_commands"] as? List<VmObject> ?: emptyList()
@@ -386,20 +455,23 @@ class MidpRuntime(
     }
 
     fun release() {
+        isReleased = true
         timers.indices.forEach { timers[it] = false }
-        runCatching { m3gBridge.release() }
-        runCatching { screenBitmap.recycle() }
-        runCatching { offscreenBitmap.recycle() }
+        synchronized(frameLock) {
+            runCatching { m3gBridge.release() }
+            runCatching { frontBufferA.recycle() }
+            runCatching { frontBufferB.recycle() }
+            runCatching { offscreenBitmap.recycle() }
+        }
     }
 
-    suspend fun invokeNative(
+    fun invokeNative(
         owner: String,
         name: String,
         desc: String,
         receiver: Any?,
         args: List<Any?>
     ): Pair<Boolean, Any?> {
-        // JSR-184 Mobile 3D Graphics API
         if (owner.startsWith("javax/microedition/m3g/")) {
             return m3gBridge.invokeNative(owner, name, desc, receiver, args)
         }
@@ -423,10 +495,27 @@ class MidpRuntime(
                     val eq = if (ls != null && rs != null) ls == rs else receiver === args.firstOrNull()
                     true to (if (eq) 1 else 0)
                 }
-                "notify", "notifyAll" -> true to Unit
+                "notify" -> {
+                    val lock = (receiver as? VmObject)?.monitorLock ?: (receiver as? VmArray)?.monitorLock
+                    val cond = (receiver as? VmObject)?.monitorCondition ?: (receiver as? VmArray)?.monitorCondition
+                    if (lock != null && cond != null && lock.isHeldByCurrentThread) cond.signal()
+                    true to Unit
+                }
+                "notifyAll" -> {
+                    val lock = (receiver as? VmObject)?.monitorLock ?: (receiver as? VmArray)?.monitorLock
+                    val cond = (receiver as? VmObject)?.monitorCondition ?: (receiver as? VmArray)?.monitorCondition
+                    if (lock != null && cond != null && lock.isHeldByCurrentThread) cond.signalAll()
+                    true to Unit
+                }
                 "wait" -> {
                     val ms = if (args.isNotEmpty()) VmArray.toLong(args[0]).coerceAtLeast(1L) else 40L
-                    interpreter.cooperativeSleep(ms.coerceAtMost(200L))
+                    val lock = (receiver as? VmObject)?.monitorLock ?: (receiver as? VmArray)?.monitorLock
+                    val cond = (receiver as? VmObject)?.monitorCondition ?: (receiver as? VmArray)?.monitorCondition
+                    if (lock != null && cond != null && lock.isHeldByCurrentThread) {
+                        runCatching { cond.await(ms.coerceAtMost(200L), TimeUnit.MILLISECONDS) }
+                    } else {
+                        interpreter.cooperativeSleep(ms.coerceAtMost(200L))
+                    }
                     true to Unit
                 }
                 else -> false to null
@@ -443,13 +532,14 @@ class MidpRuntime(
                 }
                 "getResourceAsStream" -> {
                     val path = asJavaString(args.firstOrNull()) ?: return true to null
-                    val bytes = lookupResource(path) ?: return true to null
+                    val callerClass = clsObj?.fields?.get("name") as? String
+                    val bytes = lookupResource(path, callerClass) ?: return true to null
                     true to VmObject("java/io/ByteArrayInputStream", nativeObj = ByteArrayInputStream(bytes))
                 }
                 "getName" -> true to ((clsObj?.fields?.get("name") as? String)?.replace('/', '.') ?: "")
                 "newInstance" -> {
                     val n = (clsObj?.fields?.get("name") as? String)?.replace('.', '/') ?: "java/lang/Object"
-                    true to VmObject(n)
+                    true to interpreter.newObject(n)
                 }
                 else -> false to null
             }
@@ -457,10 +547,12 @@ class MidpRuntime(
 
         // java/lang/Runtime
         if (owner == "java/lang/Runtime") {
+            val budgetBytes = emulationConfig.virtualMemoryMb.coerceAtLeast(8) * 1024L * 1024L
             return when (name) {
                 "getRuntime" -> true to VmObject("java/lang/Runtime")
-                "freeMemory" -> true to Runtime.getRuntime().freeMemory()
-                "totalMemory" -> true to Runtime.getRuntime().totalMemory()
+                "freeMemory" -> true to maxOf(budgetBytes / 2L, Runtime.getRuntime().freeMemory().coerceAtMost(budgetBytes))
+                "totalMemory" -> true to budgetBytes
+                "maxMemory" -> true to budgetBytes
                 "gc", "exit" -> true to Unit
                 else -> false to null
             }
@@ -638,6 +730,16 @@ class MidpRuntime(
                     true to obj
                 }
                 "length" -> true to sb.length
+                "capacity" -> true to sb.capacity()
+                "ensureCapacity" -> { sb.ensureCapacity(VmArray.toInt(args[0]).coerceAtLeast(0)); true to Unit }
+                "reverse" -> { sb.reverse(); true to obj }
+                "substring" -> {
+                    val start = VmArray.toInt(args[0]).coerceIn(0, sb.length)
+                    val sOut = if (args.size > 1) {
+                        sb.substring(start, VmArray.toInt(args[1]).coerceIn(start, sb.length))
+                    } else sb.substring(start)
+                    true to sOut
+                }
                 "charAt" -> true to sb[VmArray.toInt(args[0])].code
                 "setCharAt" -> {
                     val idx = VmArray.toInt(args[0])
@@ -709,9 +811,9 @@ class MidpRuntime(
                 "getProperty" -> {
                     val key = asJavaString(args.firstOrNull())
                     val prop = when (key) {
-                        "microedition.platform" -> "NokiaN95/35.0.002"
-                        "microedition.profiles" -> "MIDP-2.0"
-                        "microedition.configuration" -> "CLDC-1.1"
+                        "microedition.platform" -> resolvedPlatformProp
+                        "microedition.profiles" -> emulationConfig.midpVersion
+                        "microedition.configuration" -> emulationConfig.cldcVersion
                         "microedition.locale" -> "en-US"
                         "microedition.encoding" -> "UTF-8"
                         "microedition.commports" -> ""
@@ -719,6 +821,8 @@ class MidpRuntime(
                         "microedition.m3g.supportAntialiasing" -> "true"
                         "microedition.media.version" -> "1.1"
                         "microedition.amms.version" -> "1.0"
+                        "microedition.io.file.FileConnection.version" -> "1.0"
+                        "file.separator" -> "/"
                         else -> appProperties[key]
                     }
                     true to prop
@@ -834,6 +938,17 @@ class MidpRuntime(
             }
         }
 
+        if (owner == "java/lang/Byte" || owner == "java/lang/Short") {
+            val obj = receiver as? VmObject
+            return when (name) {
+                "<init>" -> { obj?.fields?.set("value", VmArray.toInt(args[0])); true to Unit }
+                "parseByte" -> true to (asJavaString(args[0])?.trim()?.toIntOrNull(if (args.size > 1) VmArray.toInt(args[1]) else 10)?.toByte()?.toInt() ?: 0)
+                "parseShort" -> true to (asJavaString(args[0])?.trim()?.toIntOrNull(if (args.size > 1) VmArray.toInt(args[1]) else 10)?.toShort()?.toInt() ?: 0)
+                "byteValue", "shortValue", "intValue" -> true to VmArray.toInt(obj?.fields?.get("value"))
+                else -> false to null
+            }
+        }
+
         if (owner == "java/lang/Thread") {
             val obj = receiver as? VmObject
             return when (name) {
@@ -855,7 +970,7 @@ class MidpRuntime(
                     true to Unit
                 }
                 "yield" -> {
-                    delay(1L)
+                    Thread.yield()
                     true to Unit
                 }
                 "currentThread" -> true to VmObject("java/lang/Thread")
@@ -1133,8 +1248,13 @@ class MidpRuntime(
                     "readDouble" -> true to (dis?.readDouble() ?: 0.0)
                     "readBoolean" -> true to (if (dis?.readBoolean() == true) 1 else 0)
                     "readUTF" -> true to (dis?.readUTF() ?: "")
+                    "readLine" -> {
+                        @Suppress("DEPRECATION")
+                        true to dis?.readLine()
+                    }
                     "mark" -> { dis?.mark(VmArray.toInt(args[0])); true to Unit }
                     "reset" -> { dis?.reset(); true to Unit }
+                    "markSupported" -> true to (if (dis?.markSupported() == true) 1 else 0)
                     "close" -> { dis?.close(); true to Unit }
                     else -> false to null
                 }
@@ -1231,9 +1351,66 @@ class MidpRuntime(
             }
         }
 
-        // javax/microedition/io/Connector -> fail cleanly with IOException so offline fallback works
+        // javax/microedition/io/Connector & JSR-75 sandboxed FileConnection
         if (owner == "javax/microedition/io/Connector") {
+            val url = asJavaString(args.firstOrNull()) ?: ""
+            if (url.startsWith("file://", ignoreCase = true) && sandboxRootDir != null) {
+                val resolved = resolveSandboxedFile(url)
+                    ?: throw VmThrownException(VmObject("java/lang/SecurityException", hashMapOf("detailMessage" to "Invalid file path")))
+                return true to VmObject("javax/microedition/io/file/FileConnection", nativeObj = resolved)
+            }
             throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "Network connections disabled in offline J2ME runtime")))
+        }
+
+        if (owner == "javax/microedition/io/file/FileSystemRegistry") {
+            return when (name) {
+                "listRoots" -> true to VmObject("java/util/Enumeration", nativeObj = listOf("SDCard/").iterator())
+                else -> false to null
+            }
+        }
+
+        if (owner == "javax/microedition/io/file/FileConnection") {
+            val file = (receiver as? VmObject)?.nativeObj as? File
+            return when (name) {
+                "exists" -> true to (if (file?.exists() == true) 1 else 0)
+                "isDirectory" -> true to (if (file?.isDirectory == true) 1 else 0)
+                "create" -> {
+                    file?.parentFile?.mkdirs()
+                    true to run { file?.createNewFile(); Unit }
+                }
+                "mkdir" -> { file?.mkdirs(); true to Unit }
+                "delete" -> { file?.deleteRecursively(); true to Unit }
+                "fileSize" -> true to (file?.length() ?: 0L)
+                "openInputStream" -> {
+                    if (file == null || !file.exists()) {
+                        throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "File not found")))
+                    }
+                    true to VmObject("java/io/ByteArrayInputStream", nativeObj = FileInputStream(file))
+                }
+                "openDataInputStream" -> {
+                    if (file == null || !file.exists()) {
+                        throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "File not found")))
+                    }
+                    true to VmObject("java/io/DataInputStream", nativeObj = DataInputStream(FileInputStream(file)))
+                }
+                "openOutputStream" -> {
+                    file?.parentFile?.mkdirs()
+                    true to VmObject("java/io/ByteArrayOutputStream", nativeObj = ByteArrayOutputStream())
+                }
+                "openDataOutputStream" -> {
+                    file?.parentFile?.mkdirs()
+                    val fos = if (file != null) FileOutputStream(file) else ByteArrayOutputStream()
+                    true to VmObject("java/io/DataOutputStream", nativeObj = DataOutputStream(fos))
+                }
+                "list" -> {
+                    val names = file?.list()?.toList().orEmpty()
+                    true to VmObject("java/util/Enumeration", nativeObj = names.iterator())
+                }
+                "getURL" -> true to "file:///SDCard/${file?.name ?: ""}"
+                "getName" -> true to (file?.name ?: "")
+                "close" -> true to Unit
+                else -> false to null
+            }
         }
 
         // javax/microedition/midlet/MIDlet
@@ -1362,6 +1539,7 @@ class MidpRuntime(
                     obj?.fields?.set("_commandListener", args.firstOrNull())
                     true to Unit
                 }
+                "isShown" -> true to (if (currentDisplayable === obj) 1 else 0)
                 "showNotify", "hideNotify", "keyPressed", "keyReleased", "keyRepeated",
                 "pointerPressed", "pointerDragged", "pointerReleased", "paint" -> true to Unit
                 else -> false to null
@@ -1433,6 +1611,7 @@ class MidpRuntime(
                     obj?.fields?.set("_commandListener", args.firstOrNull())
                     true to Unit
                 }
+                "isShown" -> true to (if (currentDisplayable === obj) 1 else 0)
                 "setString", "setTimeout", "setTicker", "setItemStateListener", "setSelectCommand" -> true to Unit
                 else -> false to null
             }
@@ -2181,5 +2360,20 @@ class MidpRuntime(
         }
 
         return false to null
+    }
+
+    private fun resolveSandboxedFile(url: String): File? {
+        val root = sandboxRootDir ?: return null
+        val rel = url.removePrefix("file:///")
+            .removePrefix("file://")
+            .trimStart('/')
+            .replace('\\', '/')
+        if (rel.contains("..")) return null
+        val target = File(root, rel.ifBlank { "root" }).canonicalFile
+        val canonicalRoot = root.canonicalFile
+        if (target.path != canonicalRoot.path && !target.path.startsWith(canonicalRoot.path + File.separator)) {
+            return null
+        }
+        return target
     }
 }

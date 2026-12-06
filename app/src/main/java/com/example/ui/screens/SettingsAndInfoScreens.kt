@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,6 +31,8 @@ import com.example.data.EmulatorSettings
 import com.example.data.ScalingMode
 import com.example.data.StorageStats
 import com.example.data.UiThemePalette
+import com.example.j2me.engine.CompatibilityProfile
+import com.example.j2me.engine.GraphicsQuality
 import com.example.ui.AppStrings
 import com.example.ui.components.NeonCard
 import com.example.ui.theme.CoralAlert
@@ -63,7 +67,7 @@ private val officialChannels = listOf(
     )
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     strings: AppStrings,
@@ -196,10 +200,54 @@ fun SettingsScreen(
                 }
             }
 
-            // J2ME Emulation Settings
+            // J2ME Emulation, Performance & Compatibility Profiles
             item {
                 NeonCard {
-                    Text(if (strings.isArabic) "إعدادات المحاكاة J2ME" else "J2ME Emulation", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
+                    Text(if (strings.isArabic) "الأداء والتوافق J2ME" else "J2ME Performance & Compatibility", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
+                    Spacer(Modifier.height(6.dp))
+                    SettingsSwitchRow(if (strings.isArabic) "التشغيل السريع (Fast Launch Index)" else "Fast Launch Cache", settings.fastLaunch) { v ->
+                        onUpdateSettings { it.copy(fastLaunch = v) }
+                    }
+                    SettingsSwitchRow(if (strings.isArabic) "ذاكرة التخزين المؤقت للخامات (Texture Cache)" else "Texture Cache", settings.textureCacheEnabled) { v ->
+                        onUpdateSettings { it.copy(textureCacheEnabled = v) }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(if (strings.isArabic) "جودة الرسوميات" else "Graphics Quality", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(GraphicsQuality.entries) { q ->
+                            FilterChip(
+                                selected = settings.graphicsQuality == q,
+                                onClick = { onUpdateSettings { it.copy(graphicsQuality = q) } },
+                                label = { Text(if (strings.isArabic) q.labelAr else q.labelEn, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(if (strings.isArabic) "حد سرعة الإطارات (FPS Limit)" else "FPS Limit", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(30, 45, 60).forEach { fps ->
+                            FilterChip(
+                                selected = settings.fpsLimit == fps,
+                                onClick = { onUpdateSettings { it.copy(fpsLimit = fps) } },
+                                label = { Text("$fps FPS") }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(if (strings.isArabic) "ملف التوافق مع الأجهزة" else "Compatibility Profile", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(CompatibilityProfile.entries) { prof ->
+                            FilterChip(
+                                selected = settings.compatibilityProfile == prof,
+                                onClick = { onUpdateSettings { it.copy(compatibilityProfile = prof) } },
+                                label = { Text(if (strings.isArabic) prof.labelAr else prof.labelEn, maxLines = 1) }
+                            )
+                        }
+                    }
+
                     Spacer(Modifier.height(6.dp))
                     Text(if (strings.isArabic) "دقة الشاشة الافتراضية" else "Default Screen Resolution", style = MaterialTheme.typography.labelLarge)
                     val resolutions = listOf(128 to 160, 176 to 208, 240 to 320, 320 to 240)
@@ -213,7 +261,7 @@ fun SettingsScreen(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("MIDP-1.0", "MIDP-2.0").forEach { m ->
                             FilterChip(
                                 selected = settings.midpVersion == m,
@@ -234,27 +282,40 @@ fun SettingsScreen(
                     }
                     Text("${if (strings.isArabic) "الذاكرة الافتراضية" else "Virtual Heap"}: ${settings.virtualMemoryMb} MB")
                     Slider(
-                        value = settings.virtualMemoryMb.toFloat(),
+                        value = settings.virtualMemoryMb.toFloat().coerceIn(8f, 128f),
                         onValueChange = { v -> onUpdateSettings { it.copy(virtualMemoryMb = v.toInt()) } },
-                        valueRange = 4f..64f
+                        valueRange = 8f..128f
                     )
                 }
             }
 
-            // Controls & Storage Links
+            // Controls, Storage & Diagnostics Links (FlowRow prevents any label clipping!)
             item {
                 NeonCard {
-                    Text(if (strings.isArabic) "التحكم والتخزين" else "Controls & Storage", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
+                    Text(if (strings.isArabic) "التحكم والتخزين والتشخيص" else "Controls, Storage & Diagnostics", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { onNavigate("gamepad_settings") }, modifier = Modifier.weight(1f)) {
-                            Text("Gamepad", maxLines = 1)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onNavigate("gamepad_settings") },
+                            modifier = Modifier.weight(1f, fill = true).widthIn(min = 132.dp)
+                        ) {
+                            Text("Gamepad", maxLines = 1, softWrap = false)
                         }
-                        OutlinedButton(onClick = { onNavigate("customize_controls") }, modifier = Modifier.weight(1f)) {
-                            Text(if (strings.isArabic) "الأزرار" else "Controls", maxLines = 1)
+                        OutlinedButton(
+                            onClick = { onNavigate("customize_controls") },
+                            modifier = Modifier.weight(1f, fill = true).widthIn(min = 132.dp)
+                        ) {
+                            Text(if (strings.isArabic) "أزرار التحكم" else "Controls", maxLines = 1, softWrap = false)
                         }
-                        OutlinedButton(onClick = { onNavigate("backup") }, modifier = Modifier.weight(1f)) {
-                            Text(if (strings.isArabic) "نسخ احتياطي" else "Backup", maxLines = 1)
+                        OutlinedButton(
+                            onClick = { onNavigate("backup") },
+                            modifier = Modifier.weight(1f, fill = true).widthIn(min = 148.dp)
+                        ) {
+                            Text(strings.backupRestore, maxLines = 1, softWrap = false)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
@@ -265,6 +326,15 @@ fun SettingsScreen(
                         Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(strings.compatibilityChecker, maxLines = 1)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { onNavigate("diagnostics") },
+                        modifier = Modifier.fillMaxWidth().testTag("settings_diagnostics_btn")
+                    ) {
+                        Icon(Icons.Filled.MonitorHeart, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.diagnostics, maxLines = 1)
                     }
                 }
             }

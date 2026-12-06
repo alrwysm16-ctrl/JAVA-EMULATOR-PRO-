@@ -7,6 +7,9 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.j2me.engine.CompatibilityProfile
+import com.example.j2me.engine.GraphicsQuality
+import com.example.j2me.engine.PerGameOverride
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -47,13 +50,18 @@ data class EmulatorSettings(
     val midpVersion: String = "MIDP-2.0",
     val cldcVersion: String = "CLDC-1.1",
     val compatibilityBoost: Boolean = true,
-    val virtualMemoryMb: Int = 16,
+    val virtualMemoryMb: Int = 32,
     val controllerMode: ControllerMode = ControllerMode.GAMEPAD,
     val virtualOpacity: Float = 0.85f,
     val virtualScale: Float = 1.0f,
     val hideVirtualOnGamepad: Boolean = true,
     val showFpsCounter: Boolean = true,
-    val hasSeenTelegramWelcome: Boolean = false
+    val hasSeenTelegramWelcome: Boolean = false,
+    val fastLaunch: Boolean = true,
+    val textureCacheEnabled: Boolean = true,
+    val graphicsQuality: GraphicsQuality = GraphicsQuality.HIGH,
+    val fpsLimit: Int = 60,
+    val compatibilityProfile: CompatibilityProfile = CompatibilityProfile.AUTO
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -82,6 +90,12 @@ class SettingsDataStore(private val context: Context) {
         val HIDE_VIRT_GAMEPAD = booleanPreferencesKey("hide_virt_on_gamepad")
         val SHOW_FPS = booleanPreferencesKey("show_fps")
         val SEEN_TG = booleanPreferencesKey("seen_tg_welcome")
+        val FAST_LAUNCH = booleanPreferencesKey("fast_launch")
+        val TEX_CACHE = booleanPreferencesKey("texture_cache_enabled")
+        val GFX_QUALITY = stringPreferencesKey("graphics_quality")
+        val FPS_LIMIT = intPreferencesKey("fps_limit")
+        val COMPAT_PROFILE = stringPreferencesKey("compatibility_profile")
+        val PER_GAME_OVERRIDES = stringPreferencesKey("per_game_overrides_json")
         val SEARCH_HISTORY = stringPreferencesKey("search_history_json")
         val CUSTOM_LAYOUTS = stringPreferencesKey("custom_layouts_json")
         val GAMEPAD_MAPPINGS = stringPreferencesKey("gamepad_mappings_json")
@@ -105,13 +119,18 @@ class SettingsDataStore(private val context: Context) {
             midpVersion = prefs[Keys.MIDP] ?: "MIDP-2.0",
             cldcVersion = prefs[Keys.CLDC] ?: "CLDC-1.1",
             compatibilityBoost = prefs[Keys.COMPAT] ?: true,
-            virtualMemoryMb = prefs[Keys.VMEM] ?: 16,
+            virtualMemoryMb = prefs[Keys.VMEM] ?: 32,
             controllerMode = runCatching { ControllerMode.valueOf(prefs[Keys.CTRL_MODE] ?: "GAMEPAD") }.getOrDefault(ControllerMode.GAMEPAD),
             virtualOpacity = prefs[Keys.VIRT_OPACITY] ?: 0.85f,
             virtualScale = prefs[Keys.VIRT_SCALE] ?: 1.0f,
             hideVirtualOnGamepad = prefs[Keys.HIDE_VIRT_GAMEPAD] ?: true,
             showFpsCounter = prefs[Keys.SHOW_FPS] ?: true,
-            hasSeenTelegramWelcome = prefs[Keys.SEEN_TG] ?: false
+            hasSeenTelegramWelcome = prefs[Keys.SEEN_TG] ?: false,
+            fastLaunch = prefs[Keys.FAST_LAUNCH] ?: true,
+            textureCacheEnabled = prefs[Keys.TEX_CACHE] ?: true,
+            graphicsQuality = GraphicsQuality.fromKey(prefs[Keys.GFX_QUALITY]),
+            fpsLimit = (prefs[Keys.FPS_LIMIT] ?: 60).coerceIn(15, 60),
+            compatibilityProfile = CompatibilityProfile.fromKey(prefs[Keys.COMPAT_PROFILE])
         )
     }
 
@@ -125,6 +144,10 @@ class SettingsDataStore(private val context: Context) {
 
     val customLayoutsRawFlow: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_LAYOUTS] ?: "{}" }
     val gamepadMappingsRawFlow: Flow<String> = context.dataStore.data.map { it[Keys.GAMEPAD_MAPPINGS] ?: "{}" }
+    val perGameOverridesRawFlow: Flow<String> = context.dataStore.data.map { it[Keys.PER_GAME_OVERRIDES] ?: "{}" }
+    val perGameOverridesFlow: Flow<Map<String, PerGameOverride>> = perGameOverridesRawFlow.map { raw ->
+        PerGameOverride.parseMap(raw)
+    }
 
     suspend fun updateSettings(transform: (EmulatorSettings) -> EmulatorSettings) {
         val current = settingsFlow.first()
@@ -153,7 +176,33 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.HIDE_VIRT_GAMEPAD] = updated.hideVirtualOnGamepad
             prefs[Keys.SHOW_FPS] = updated.showFpsCounter
             prefs[Keys.SEEN_TG] = updated.hasSeenTelegramWelcome
+            prefs[Keys.FAST_LAUNCH] = updated.fastLaunch
+            prefs[Keys.TEX_CACHE] = updated.textureCacheEnabled
+            prefs[Keys.GFX_QUALITY] = updated.graphicsQuality.key
+            prefs[Keys.FPS_LIMIT] = updated.fpsLimit
+            prefs[Keys.COMPAT_PROFILE] = updated.compatibilityProfile.key
         }
+    }
+
+    suspend fun updatePerGameOverride(gameId: String, transform: (PerGameOverride) -> PerGameOverride) {
+        context.dataStore.edit { prefs ->
+            val map = PerGameOverride.parseMap(prefs[Keys.PER_GAME_OVERRIDES] ?: "{}").toMutableMap()
+            val cur = map[gameId] ?: PerGameOverride(gameId = gameId)
+            map[gameId] = transform(cur)
+            prefs[Keys.PER_GAME_OVERRIDES] = PerGameOverride.serializeMap(map)
+        }
+    }
+
+    suspend fun clearPerGameOverride(gameId: String) {
+        context.dataStore.edit { prefs ->
+            val map = PerGameOverride.parseMap(prefs[Keys.PER_GAME_OVERRIDES] ?: "{}").toMutableMap()
+            map.remove(gameId)
+            prefs[Keys.PER_GAME_OVERRIDES] = PerGameOverride.serializeMap(map)
+        }
+    }
+
+    suspend fun saveAllPerGameOverridesRaw(rawJson: String) {
+        context.dataStore.edit { prefs -> prefs[Keys.PER_GAME_OVERRIDES] = rawJson }
     }
 
     suspend fun resetDefaults() {

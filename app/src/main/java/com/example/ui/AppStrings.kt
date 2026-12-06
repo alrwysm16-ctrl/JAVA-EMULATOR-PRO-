@@ -48,7 +48,9 @@ data class AppStrings(
     val rightsFooter: String,
     val poweredBy: String,
     val privacyPolicy: String,
-    val termsOfUse: String
+    val termsOfUse: String,
+    val diagnostics: String,
+    val reimportJar: String
 ) {
     companion object {
         fun forLanguage(lang: AppLanguage): AppStrings = if (lang == AppLanguage.AR) {
@@ -98,7 +100,9 @@ data class AppStrings(
                 rightsFooter = "جميع الحقوق محفوظة لقناة تطبيقاتي APK PLUS في التليجرام.",
                 poweredBy = "JAVA EMULATOR PRO • Powered by APK PLUS",
                 privacyPolicy = "سياسة الخصوصية",
-                termsOfUse = "شروط الاستخدام"
+                termsOfUse = "شروط الاستخدام",
+                diagnostics = "تشخيص المحاكي",
+                reimportJar = "إعادة استيراد JAR"
             )
         } else {
             AppStrings(
@@ -147,7 +151,9 @@ data class AppStrings(
                 rightsFooter = "All rights reserved to APK PLUS Telegram Channel.",
                 poweredBy = "JAVA EMULATOR PRO • Powered by APK PLUS",
                 privacyPolicy = "Privacy Policy",
-                termsOfUse = "Terms of Use"
+                termsOfUse = "Terms of Use",
+                diagnostics = "Emulator Diagnostics",
+                reimportJar = "Re-import JAR"
             )
         }
     }

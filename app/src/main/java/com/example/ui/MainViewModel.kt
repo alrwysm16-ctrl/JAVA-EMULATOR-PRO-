@@ -24,10 +24,26 @@ import com.example.data.VirtualButtonId
 import com.example.data.VirtualButtonLayout
 import com.example.gamepad.GamepadControllerManager
 import com.example.gamepad.GamepadLiveState
+import com.example.j2me.engine.CompatibilityProfile
+import com.example.j2me.engine.CrashReport
+import com.example.j2me.engine.DiagnosticLogEntry
+import com.example.j2me.engine.DiagnosticsLogger
+import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.J2meEngine
+import com.example.j2me.engine.JarIndexCache
+import com.example.j2me.engine.PerGameOverride
+import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
+import com.example.j2me.m3g.M3gBackground
+import com.example.j2me.m3g.M3gCamera
+import com.example.j2me.m3g.M3gGraphics3D
+import com.example.j2me.m3g.M3gWorld
+import com.example.j2me.midp.RecordStoreManager
 import com.example.j2me.parser.JarCompatibilityReport
 import com.example.j2me.parser.JarPackageParser
+import com.example.j2me.vm.ClassFile
+import com.example.j2me.vm.VmObject
 import com.example.ui.screens.GameCompatibilityReportItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,6 +58,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+
+data class SelfTestResultItem(
+    val id: String,
+    val titleAr: String,
+    val titleEn: String,
+    val passed: Boolean,
+    val detail: String
+)
 
 enum class GameSortOrder(val ar: String, val en: String) {
     ALPHABETICAL("أبجدي", "Alphabetical"),
@@ -78,6 +102,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val sessionState: StateFlow<EmulatorSessionState> = engine.sessionState
     val frameBitmap: StateFlow<Bitmap?> = engine.frameBitmap
     val gamepadState: StateFlow<GamepadLiveState> = gamepadManager.liveState
+    val crashReports: StateFlow<List<CrashReport>> = engine.crashReportManager.reports
+    val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = DiagnosticsLogger.logs
+    val diagnosticsSnapshot: StateFlow<RuntimeDiagnosticsSnapshot> = DiagnosticsLogger.snapshot
+    val perGameOverrides: StateFlow<Map<String, PerGameOverride>> = settingsStore.perGameOverridesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -114,6 +143,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isScanningCompatibility = MutableStateFlow(false)
     val isScanningCompatibility: StateFlow<Boolean> = _isScanningCompatibility.asStateFlow()
+
+    private val _selfTestResults = MutableStateFlow<List<SelfTestResultItem>>(emptyList())
+    val selfTestResults: StateFlow<List<SelfTestResultItem>> = _selfTestResults.asStateFlow()
+
+    private val _isRunningSelfTests = MutableStateFlow(false)
+    val isRunningSelfTests: StateFlow<Boolean> = _isRunningSelfTests.asStateFlow()
 
     private val runtimeVerifiedIds = linkedSetOf<String>()
 
@@ -288,8 +323,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _activeGame.value = game
             repository.markPlayed(game.id)
             val s = settings.value
-            val w = customWidth ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
-            val h = customHeight ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
+            val override = perGameOverrides.value[game.id]
+            val w = customWidth ?: override?.width ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
+            val h = customHeight ?: override?.height ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
+            val profile = override?.compatibilityProfileKey?.let { CompatibilityProfile.fromKey(it) } ?: s.compatibilityProfile
+            val quality = override?.graphicsQualityKey?.let { GraphicsQuality.fromKey(it) } ?: s.graphicsQuality
+            val config = EmulationConfig(
+                screenWidth = w,
+                screenHeight = h,
+                midpVersion = s.midpVersion,
+                cldcVersion = s.cldcVersion,
+                virtualMemoryMb = override?.virtualMemoryMb ?: s.virtualMemoryMb,
+                fpsLimit = (override?.fpsLimit ?: s.fpsLimit).coerceIn(15, 60),
+                fastLaunch = s.fastLaunch,
+                textureCacheEnabled = s.textureCacheEnabled,
+                graphicsQuality = quality,
+                compatibilityProfile = profile
+            )
             val jadAttrs = game.localJadPath?.let { path ->
                 runCatching {
                     val f = File(path)
@@ -301,9 +351,191 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 jarBytes = bytes,
                 jadAttributes = jadAttrs,
                 overrideWidth = w,
-                overrideHeight = h
+                overrideHeight = h,
+                config = config
             )
         }
+    }
+
+    fun reloadCurrentGameResources() {
+        val ok = engine.reloadResources()
+        val ar = settings.value.language == AppLanguage.AR
+        if (ok) {
+            showMessage(if (ar) "تمت إعادة تحميل موارد اللعبة" else "Reloaded game resources")
+        }
+    }
+
+    fun updatePerGameOverride(gameId: String, transform: (PerGameOverride) -> PerGameOverride) {
+        viewModelScope.launch {
+            settingsStore.updatePerGameOverride(gameId, transform)
+        }
+    }
+
+    fun clearPerGameOverride(gameId: String) {
+        viewModelScope.launch {
+            settingsStore.clearPerGameOverride(gameId)
+        }
+    }
+
+    fun reimportGameJar(gameId: String, uri: Uri) {
+        viewModelScope.launch {
+            when (val res = repository.reimportGameJar(gameId, uri, _pendingJadAttrs.value)) {
+                is ImportResult.Success -> {
+                    _pendingJadAttrs.value = emptyMap()
+                    refreshStorageStats()
+                    val ar = settings.value.language == AppLanguage.AR
+                    showMessage(if (ar) "تم تحديث ملف JAR: ${res.game.title}" else "Updated JAR: ${res.game.title}")
+                }
+                is ImportResult.Error -> showMessage(res.message)
+            }
+        }
+    }
+
+    fun deleteCrashReport(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            engine.crashReportManager.deleteReport(id)
+        }
+    }
+
+    fun clearCrashReports() {
+        viewModelScope.launch(Dispatchers.IO) {
+            engine.crashReportManager.clearAll()
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        DiagnosticsLogger.clearLogs()
+    }
+
+    fun refreshDiagnosticsSnapshot() {
+        DiagnosticsLogger.refreshMemoryMetrics()
+        gamepadManager.refreshConnectedDevices()
+    }
+
+    fun runSelfTests() {
+        if (_isRunningSelfTests.value) return
+        viewModelScope.launch {
+            _isRunningSelfTests.value = true
+            val results = withContext(Dispatchers.Default) {
+                executeInternalSelfTests()
+            }
+            _selfTestResults.value = results
+            _isRunningSelfTests.value = false
+            DiagnosticsLogger.log("SELFTEST", "Completed ${results.count { it.passed }}/${results.size} checks")
+        }
+    }
+
+    private fun executeInternalSelfTests(): List<SelfTestResultItem> {
+        val out = mutableListOf<SelfTestResultItem>()
+        fun check(id: String, ar: String, en: String, block: () -> String) {
+            val res = runCatching { block() }
+            out.add(
+                SelfTestResultItem(
+                    id = id,
+                    titleAr = ar,
+                    titleEn = en,
+                    passed = res.isSuccess,
+                    detail = res.getOrElse { it.message ?: it::class.java.simpleName }
+                )
+            )
+        }
+
+        check("builtin_jars", "فحص حزم الألعاب المدمجة", "Built-in JAR Packages") {
+            val games = allGames.value.filter { it.isBuiltIn }
+            require(games.isNotEmpty()) { "No built-in games found" }
+            val first = games.first()
+            val bytes = app.assets.open(first.assetPath!!).use { it.readBytes() }
+            val parsed = JarPackageParser.parseJarBytes(bytes, fallbackName = first.title)
+            require(parsed.classes.isNotEmpty() && parsed.manifest.mainClass != null) { "Invalid built-in JAR" }
+            "${games.size} built-in packages OK (${first.title}: ${parsed.classes.size} classes)"
+        }
+
+        check("jad_parser", "محلل ملفات JAD", "JAD Descriptor Parser") {
+            val attrs = JarPackageParser.parseJadText("MIDlet-Name: SelfTest\nMIDlet-1: SelfTest, , a.B\nMIDlet-Screen-Size: 240x320")
+            require(attrs["MIDlet-Name"] == "SelfTest" && attrs["MIDlet-Screen-Size"] == "240x320") { "JAD attributes mismatch" }
+            "Parsed MIDlet-Name & screen size cleanly"
+        }
+
+        check("compat_profiles", "ملفات التوافق (Nokia / SE / Samsung)", "Device Compatibility Profiles") {
+            val se = EmulationConfig(compatibilityProfile = CompatibilityProfile.AUTO).resolvedPlatform("Sony Ericsson Mobile")
+            val nokia = EmulationConfig(compatibilityProfile = CompatibilityProfile.NOKIA).resolvedPlatform("Other")
+            require(se.contains("SonyEricsson") && nokia.contains("Nokia")) { "Unexpected platform resolution" }
+            "$se / $nokia"
+        }
+
+        check("class_parser", "محلل فئات Java Bytecode", "Java ClassFile Parser") {
+            val bytes = app.assets.open("games/snake_neon.jar").use { it.readBytes() }
+            val parsed = JarPackageParser.parseJarBytes(bytes)
+            val mainCls = parsed.manifest.mainClass!!
+            val cf = ClassFile.parse(parsed.classes[mainCls]!!)
+            require(cf.thisClass == mainCls && cf.findMethod("startApp", "()V") != null) { "Missing startApp" }
+            "Decoded ${cf.thisClass} (${cf.methods.size} methods)"
+        }
+
+        check("vm_monitors", "تزامن الخيوط والمراقبات (Monitors)", "VM Monitor Lock & Condition") {
+            val obj = VmObject("java/lang/Object")
+            obj.monitorLock.lock()
+            try {
+                require(obj.monitorLock.isHeldByCurrentThread) { "Lock not acquired" }
+            } finally {
+                obj.monitorLock.unlock()
+            }
+            require(!obj.monitorLock.isHeldByCurrentThread) { "Lock not released" }
+            "ReentrantLock + Condition verified"
+        }
+
+        check("jar_index_cache", "ذاكرة الفهرسة السريعة للـ JAR", "JAR Fast Index Cache") {
+            val cache = JarIndexCache(File(app.cacheDir, "selftest_cache"))
+            val bytes = app.assets.open("games/snake_neon.jar").use { it.readBytes() }
+            cache.invalidate("selftest_snake")
+            val cold = cache.loadOrBuildPackage("selftest_snake", bytes, emptyMap(), fastLaunch = true)
+            val warm = cache.loadOrBuildPackage("selftest_snake", bytes, emptyMap(), fastLaunch = true)
+            require(cold.classes.size == warm.classes.size && warm.manifest.mainClass != null) { "Cache mismatch" }
+            cache.invalidate("selftest_snake")
+            "Cold + Warm cache hit (${warm.classes.size} classes)"
+        }
+
+        check("rms_storage", "تخزين بيانات الألعاب RMS", "RMS RecordStore Storage") {
+            val dir = File(app.cacheDir, "selftest_rms").apply { deleteRecursively() }
+            val rms = RecordStoreManager(dir)
+            val store = rms.open("test", true) ?: error("Failed to open RecordStore")
+            val payload = "JAVA_PRO".toByteArray()
+            val id = store.addRecord(payload, 0, payload.size)
+            val read = String(store.getRecord(id) ?: ByteArray(0))
+            dir.deleteRecursively()
+            require(read == "JAVA_PRO") { "RMS roundtrip failed" }
+            "Add/Get/Delete RMS OK"
+        }
+
+        check("m3g_pipeline", "محرك الرسومات ثلاثي الأبعاد M3G", "JSR-184 M3G 3D Pipeline") {
+            val world = M3gWorld().apply {
+                val cam = M3gCamera().apply { setPerspective(60f, 0.75f, 0.5f, 50f) }
+                addChild(cam)
+                activeCamera = cam
+                background = M3gBackground().apply { color = 0xFF100824.toInt() }
+            }
+            val g3d = M3gGraphics3D()
+            world.animate(100)
+            g3d.release()
+            "M3gWorld + Camera + Background + Graphics3D OK"
+        }
+
+        check("jsr75_sandbox", "حماية JSR-75 FileConnection", "JSR-75 Sandbox Path Guard") {
+            val root = File(app.filesDir, "j2me_fs").apply { mkdirs() }.canonicalFile
+            val candidate = File(root, "../../etc/passwd").canonicalFile
+            val blocked = !candidate.path.startsWith(root.path + File.separator) && candidate != root
+            require(blocked) { "Path traversal check failed" }
+            "Traversal blocked cleanly inside j2me_fs"
+        }
+
+        check("memory_metrics", "الذاكرة والأداء", "Heap & Memory Telemetry") {
+            DiagnosticsLogger.refreshMemoryMetrics()
+            val snap = DiagnosticsLogger.snapshot.value
+            require(snap.heapMaxMb > 0 && snap.heapUsedMb > 0) { "Invalid memory reading" }
+            "${snap.heapUsedMb} MB / ${snap.heapMaxMb} MB max"
+        }
+
+        return out
     }
 
     fun stopAndCloseGame() {

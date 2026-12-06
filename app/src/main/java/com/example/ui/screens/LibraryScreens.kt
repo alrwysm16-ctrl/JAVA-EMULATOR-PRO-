@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -33,7 +35,7 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun GamesLibraryScreen(
     title: String,
@@ -56,7 +58,8 @@ fun GamesLibraryScreen(
     onImportMultiple: () -> Unit,
     onRenameGame: (GameEntity, String) -> Unit,
     onDeleteGame: (GameEntity) -> Unit,
-    onChangeCover: (GameEntity) -> Unit
+    onChangeCover: (GameEntity) -> Unit,
+    onReimportJar: (GameEntity) -> Unit = {}
 ) {
     var renameTarget by remember { mutableStateOf<GameEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -85,22 +88,32 @@ fun GamesLibraryScreen(
         )
 
         if (showImportActions) {
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(onClick = onImportJar, modifier = Modifier.weight(1f).testTag("btn_import_jar")) {
+                Button(
+                    onClick = onImportJar,
+                    modifier = Modifier.weight(1f, fill = true).widthIn(min = 128.dp).testTag("btn_import_jar")
+                ) {
                     Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(strings.importJar, maxLines = 1)
+                    Spacer(Modifier.width(6.dp))
+                    Text(strings.importJar, maxLines = 1, softWrap = false)
                 }
-                OutlinedButton(onClick = onImportJad, modifier = Modifier.weight(1f).testTag("btn_import_jad")) {
-                    Text(strings.importJad, maxLines = 1)
+                OutlinedButton(
+                    onClick = onImportJad,
+                    modifier = Modifier.weight(1f, fill = true).widthIn(min = 124.dp).testTag("btn_import_jad")
+                ) {
+                    Text(strings.importJad, maxLines = 1, softWrap = false)
                 }
-                OutlinedButton(onClick = onImportMultiple, modifier = Modifier.weight(1f).testTag("btn_import_multi")) {
-                    Text(if (strings.isArabic) "متعدد" else "Multi", maxLines = 1)
+                OutlinedButton(
+                    onClick = onImportMultiple,
+                    modifier = Modifier.widthIn(min = 96.dp).testTag("btn_import_multi")
+                ) {
+                    Text(if (strings.isArabic) "استيراد متعدد" else "Multi-Import", maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -192,12 +205,16 @@ fun GamesLibraryScreen(
                             onInfo = { onShowInfo(game) }
                         )
                         if (showLocalActions && !game.isBuiltIn) {
-                            Row(
+                            FlowRow(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.End
+                                horizontalArrangement = Arrangement.End,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
+                                TextButton(onClick = { onReimportJar(game) }) {
+                                    Text(strings.reimportJar, color = CyberCyan)
+                                }
                                 TextButton(onClick = { onChangeCover(game) }) {
                                     Text(if (strings.isArabic) "تعديل الغلاف" else "Cover")
                                 }

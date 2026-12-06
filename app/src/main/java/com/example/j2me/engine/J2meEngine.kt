@@ -9,7 +9,6 @@ import android.os.VibratorManager
 import com.example.j2me.midp.AudioTonePlayer
 import com.example.j2me.midp.MidpRuntime
 import com.example.j2me.midp.RecordStoreManager
-import com.example.j2me.parser.JarPackageParser
 import com.example.j2me.parser.ParsedJarPackage
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmStoppedException
@@ -17,7 +16,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +24,10 @@ import java.io.File
 
 sealed interface EmulatorSessionState {
     data object Idle : EmulatorSessionState
-    data object Loading : EmulatorSessionState
+    data class Loading(
+        val stage: EmulatorLoadStage = EmulatorLoadStage.INSPECTING_JAR,
+        val gameTitle: String = ""
+    ) : EmulatorSessionState
     data class Running(
         val gameTitle: String,
         val screenWidth: Int,
@@ -44,6 +45,10 @@ class J2meEngine(private val context: Context) {
     private var runtime: MidpRuntime? = null
     private var audioPlayer: AudioTonePlayer? = null
 
+    val crashReportManager = CrashReportManager(context.filesDir)
+    private val jarIndexCache = JarIndexCache(context.filesDir)
+    private val j2meFsRoot = File(context.filesDir, "j2me_fs").apply { mkdirs() }
+
     private val _sessionState = MutableStateFlow<EmulatorSessionState>(EmulatorSessionState.Idle)
     val sessionState: StateFlow<EmulatorSessionState> = _sessionState.asStateFlow()
 
@@ -53,8 +58,10 @@ class J2meEngine(private val context: Context) {
     private var currentJarBytes: ByteArray? = null
     private var currentJadAttributes: Map<String, String> = emptyMap()
     private var currentGameId: String = ""
+    private var currentGameTitle: String = ""
     private var currentOverrideWidth: Int? = null
     private var currentOverrideHeight: Int? = null
+    private var currentConfig: EmulationConfig = EmulationConfig()
 
     // Real FPS measurement window
     private var frameTimestamps = ArrayDeque<Long>()
@@ -84,7 +91,8 @@ class J2meEngine(private val context: Context) {
         jarBytes: ByteArray,
         jadAttributes: Map<String, String> = emptyMap(),
         overrideWidth: Int? = null,
-        overrideHeight: Int? = null
+        overrideHeight: Int? = null,
+        config: EmulationConfig = EmulationConfig()
     ) {
         stop()
         currentJarBytes = jarBytes
@@ -92,27 +100,46 @@ class J2meEngine(private val context: Context) {
         currentGameId = gameId
         currentOverrideWidth = overrideWidth
         currentOverrideHeight = overrideHeight
-        _sessionState.value = EmulatorSessionState.Loading
+        currentConfig = config
+        _sessionState.value = EmulatorSessionState.Loading(EmulatorLoadStage.INSPECTING_JAR)
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         vmScope = scope
 
         scope.launch {
+            var currentStage = EmulatorLoadStage.INSPECTING_JAR
             try {
-                val pkg: ParsedJarPackage = JarPackageParser.parseJarBytes(jarBytes, jadAttributes)
-                val targetW = overrideWidth ?: pkg.manifest.screenWidth
-                val targetH = overrideHeight ?: pkg.manifest.screenHeight
+                DiagnosticsLogger.log("ENGINE", "Launching gameId=$gameId (${jarBytes.size / 1024} KB)")
+                val pkg: ParsedJarPackage = jarIndexCache.loadOrBuildPackage(
+                    gameId = gameId,
+                    jarBytes = jarBytes,
+                    jadAttributes = jadAttributes,
+                    fastLaunch = config.fastLaunch
+                )
+                currentGameTitle = pkg.manifest.name
+                val targetW = (overrideWidth ?: pkg.manifest.screenWidth).coerceIn(96, 1280)
+                val targetH = (overrideHeight ?: pkg.manifest.screenHeight).coerceIn(96, 1280)
 
                 val blockingApis = pkg.compatibility.unsupportedApis.filter {
                     it.contains("Mascot", ignoreCase = true) ||
                         it.contains("Missing MIDlet", ignoreCase = true)
                 }
                 if (blockingApis.isNotEmpty()) {
-                    _sessionState.value = EmulatorSessionState.Error(
-                        "${pkg.compatibility.summaryAr}\n${pkg.compatibility.summaryEn}\n[${blockingApis.joinToString(", ")}]"
+                    val errText = "${pkg.compatibility.summaryAr}\n${pkg.compatibility.summaryEn}\n[${blockingApis.joinToString(", ")}]"
+                    crashReportManager.recordCrash(
+                        gameId = gameId,
+                        gameTitle = pkg.manifest.name,
+                        stage = currentStage.name,
+                        errorType = "UnsupportedAPI",
+                        message = errText,
+                        missingApis = blockingApis
                     )
+                    _sessionState.value = EmulatorSessionState.Error(errText)
                     return@launch
                 }
+
+                currentStage = EmulatorLoadStage.INIT_RUNTIME
+                _sessionState.value = EmulatorSessionState.Loading(currentStage, pkg.manifest.name)
 
                 val mainClass = pkg.manifest.mainClass
                     ?: error("No MIDlet main class declared in MANIFEST.MF or JAD")
@@ -126,18 +153,48 @@ class J2meEngine(private val context: Context) {
                 }
                 audioPlayer = audio
 
+                currentStage = EmulatorLoadStage.LOADING_LIBRARIES
+                _sessionState.value = EmulatorSessionState.Loading(currentStage, pkg.manifest.name)
+
+                val resolvedPlatform = config.resolvedPlatform(pkg.manifest.vendor, pkg.classes.keys)
+                val effectiveConfig = config.copy(
+                    screenWidth = targetW,
+                    screenHeight = targetH
+                )
+                DiagnosticsLogger.updateSnapshot {
+                    it.copy(
+                        currentGameTitle = pkg.manifest.name,
+                        currentGameId = gameId,
+                        activeProfile = "${config.compatibilityProfile.labelEn} ($resolvedPlatform)",
+                        lastError = "",
+                        missingApis = pkg.compatibility.unsupportedApis
+                    )
+                }
+
                 lateinit var vm: VmInterpreter
                 vm = VmInterpreter(
                     classBytesMap = pkg.classes,
                     vmScope = scope,
+                    fpsLimit = config.fpsLimit,
                     onFatalError = { errMsg ->
+                        val diag = buildDiagnosticError(errMsg, vm.missingSymbols)
+                        crashReportManager.recordCrash(
+                            gameId = gameId,
+                            gameTitle = pkg.manifest.name,
+                            stage = currentStage.name,
+                            errorType = "RuntimeException",
+                            message = diag,
+                            missingApis = vm.missingSymbols.take(6).toList()
+                        )
                         if (_sessionState.value !is EmulatorSessionState.Error) {
-                            _sessionState.value = EmulatorSessionState.Error(
-                                buildDiagnosticError(errMsg, vm.missingSymbols)
-                            )
+                            _sessionState.value = EmulatorSessionState.Error(diag)
                         }
                     }
                 )
+
+                currentStage = EmulatorLoadStage.LOADING_RESOURCES
+                _sessionState.value = EmulatorSessionState.Loading(currentStage, pkg.manifest.name)
+
                 val midp = MidpRuntime(
                     interpreter = vm,
                     screenWidth = targetW,
@@ -153,16 +210,26 @@ class J2meEngine(private val context: Context) {
                         if (st is EmulatorSessionState.Running) {
                             _sessionState.value = st.copy(realFps = fps)
                         }
+                        DiagnosticsLogger.updateSnapshot { it.copy(currentFps = fps) }
                     },
                     onVibrate = { ms -> triggerVibration(ms) },
                     onNotifyDestroyed = {
+                        DiagnosticsLogger.log("ENGINE", "${pkg.manifest.name} notified destroyed cleanly")
                         _sessionState.value = EmulatorSessionState.Idle
-                    }
+                    },
+                    emulationConfig = effectiveConfig,
+                    resolvedPlatformProp = resolvedPlatform,
+                    sandboxRootDir = j2meFsRoot
                 )
 
                 vm.runtime = midp
                 interpreter = vm
                 runtime = midp
+
+                currentStage = EmulatorLoadStage.STARTING_MIDLET
+                _sessionState.value = EmulatorSessionState.Loading(currentStage, pkg.manifest.name)
+
+                vm.startEventLoop()
 
                 _sessionState.value = EmulatorSessionState.Running(
                     gameTitle = pkg.manifest.name,
@@ -172,31 +239,49 @@ class J2meEngine(private val context: Context) {
                     realFps = 0
                 )
 
-                vm.startEventLoop()
-
-                // Watchdog to catch games stuck before first display frame
-                scope.launch {
-                    delay(4000L)
-                    if (!vm.isStopped && !vm.isPaused && !midp.hasDrawnContent && _sessionState.value is EmulatorSessionState.Running) {
-                        val missing = vm.missingSymbols.take(4).joinToString(", ")
-                        val detail = if (missing.isNotBlank()) {
-                            "تعذر رسم شاشة اللعبة لعدم اكتمال تنفيذ: $missing"
-                        } else {
-                            "لم تقم اللعبة برسم أي إطار على الشاشة (تحقق من توافق ملف JAR)"
-                        }
-                        _sessionState.value = EmulatorSessionState.Error(detail)
-                    }
-                }
-
+                DiagnosticsLogger.log("VM", "Starting MIDlet $mainClass (${targetW}x$targetH @ ${config.fpsLimit}fps)")
                 vm.instantiateAndStartMidlet(mainClass)
             } catch (_: VmStoppedException) {
-                // Clean exit
-            } catch (t: Throwable) {
-                _sessionState.value = EmulatorSessionState.Error(
-                    t.message ?: "Failed to start J2ME MIDlet"
+                // Clean stop
+            } catch (oom: OutOfMemoryError) {
+                System.gc()
+                val msg = "OutOfMemoryError while running $currentGameTitle: ${oom.message ?: "heap exhausted"}"
+                crashReportManager.recordCrash(
+                    gameId = gameId,
+                    gameTitle = currentGameTitle.ifBlank { gameId },
+                    stage = currentStage.name,
+                    errorType = "OutOfMemoryError",
+                    message = msg,
+                    throwable = oom
                 )
+                _sessionState.value = EmulatorSessionState.Error(msg)
+            } catch (t: Throwable) {
+                val msg = t.message ?: "Failed to start J2ME MIDlet (${t::class.java.simpleName})"
+                crashReportManager.recordCrash(
+                    gameId = gameId,
+                    gameTitle = currentGameTitle.ifBlank { gameId },
+                    stage = currentStage.name,
+                    errorType = t::class.java.simpleName,
+                    message = msg,
+                    throwable = t
+                )
+                _sessionState.value = EmulatorSessionState.Error(msg)
             }
         }
+    }
+
+    fun reloadResources(): Boolean {
+        val bytes = currentJarBytes ?: return false
+        jarIndexCache.invalidate(currentGameId)
+        startJar(
+            gameId = currentGameId,
+            jarBytes = bytes,
+            jadAttributes = currentJadAttributes,
+            overrideWidth = currentOverrideWidth,
+            overrideHeight = currentOverrideHeight,
+            config = currentConfig
+        )
+        return true
     }
 
     private fun buildDiagnosticError(errMsg: String, missingSymbols: Set<String>): String {
@@ -234,7 +319,14 @@ class J2meEngine(private val context: Context) {
 
     fun restart() {
         val bytes = currentJarBytes ?: return
-        startJar(currentGameId, bytes, currentJadAttributes, overrideWidth = currentOverrideWidth, overrideHeight = currentOverrideHeight)
+        startJar(
+            gameId = currentGameId,
+            jarBytes = bytes,
+            jadAttributes = currentJadAttributes,
+            overrideWidth = currentOverrideWidth,
+            overrideHeight = currentOverrideHeight,
+            config = currentConfig
+        )
     }
 
     fun stop() {
@@ -285,6 +377,7 @@ class J2meEngine(private val context: Context) {
             file.parentFile?.mkdirs()
             file.writeBytes(bytes)
             vm.isPaused = wasPaused
+            DiagnosticsLogger.log("ENGINE", "Saved slot $slot for $currentGameId")
             true
         }.getOrDefault(false)
     }
@@ -299,6 +392,7 @@ class J2meEngine(private val context: Context) {
             vm.isPaused = true
             vm.importSaveState(file.readBytes())
             vm.isPaused = wasPaused
+            DiagnosticsLogger.log("ENGINE", "Loaded slot $slot for $currentGameId")
             true
         }.getOrDefault(false)
     }

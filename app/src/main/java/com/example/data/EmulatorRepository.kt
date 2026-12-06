@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import com.example.j2me.engine.CompatibilityProfile
+import com.example.j2me.engine.GraphicsQuality
+import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.parser.JarPackageParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -75,6 +78,7 @@ class EmulatorRepository(
         g.localJadPath?.let { File(it).delete() }
         g.coverImagePath?.let { File(it).delete() }
         File(context.filesDir, "rms/$id").deleteRecursively()
+        JarIndexCache(context.filesDir).invalidate(id)
         gameDao.deleteById(id)
     }
 
@@ -174,9 +178,63 @@ class EmulatorRepository(
         )
     }
 
+    suspend fun reimportGameJar(
+        gameId: String,
+        uri: Uri,
+        pairedJadAttributes: Map<String, String> = emptyMap()
+    ): ImportResult = withContext(Dispatchers.IO) {
+        runCatching {
+            val existing = gameDao.getById(gameId)
+                ?: return@withContext importJarOrJadFromUri(uri, pairedJadAttributes)
+            val fileName = resolveFileName(uri) ?: "${existing.title}.jar"
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@withContext ImportResult.Error("Unable to read selected file")
+            if (fileName.lowercase().endsWith(".jad")) {
+                return@withContext ImportResult.Error("Select the matching .JAR file to replace this game.")
+            }
+            val parsed = JarPackageParser.parseJarBytes(
+                jarBytes = bytes,
+                jadAttributes = pairedJadAttributes,
+                fallbackName = existing.title
+            )
+            val jarDir = File(context.filesDir, "jars").apply { mkdirs() }
+            val jarFile = File(jarDir, "$gameId.jar")
+            jarFile.writeBytes(bytes)
+            JarIndexCache(context.filesDir).invalidate(gameId)
+
+            var coverPath = existing.coverImagePath
+            if (parsed.iconBytes != null) {
+                val covDir = File(context.filesDir, "covers").apply { mkdirs() }
+                val covFile = File(covDir, "$gameId.png")
+                covFile.writeBytes(parsed.iconBytes)
+                coverPath = covFile.absolutePath
+            }
+            val updated = existing.copy(
+                title = parsed.manifest.name.ifBlank { existing.title },
+                developer = parsed.manifest.vendor.ifBlank { existing.developer },
+                version = parsed.manifest.version.ifBlank { existing.version },
+                fileSizeBytes = bytes.size.toLong(),
+                screenWidth = parsed.manifest.screenWidth,
+                screenHeight = parsed.manifest.screenHeight,
+                isBuiltIn = false,
+                assetPath = null,
+                localJarPath = jarFile.absolutePath,
+                coverImagePath = coverPath,
+                midpProfile = parsed.manifest.profile,
+                cldcConfig = parsed.manifest.configuration,
+                addedAt = System.currentTimeMillis()
+            )
+            gameDao.upsert(updated)
+            ImportResult.Success(updated)
+        }.getOrElse { t ->
+            ImportResult.Error(t.message ?: "Failed to re-import JAR")
+        }
+    }
+
     suspend fun clearRmsAndSaveStates() = withContext(Dispatchers.IO) {
         File(context.filesDir, "rms").deleteRecursively()
         File(context.filesDir, "savestates").deleteRecursively()
+        File(context.filesDir, "jar_cache").deleteRecursively()
     }
 
     suspend fun exportFullBackupJson(): String = withContext(Dispatchers.IO) {
@@ -185,10 +243,11 @@ class EmulatorRepository(
         val sites = siteDao.getAllOnce()
         val layouts = settingsStore.customLayoutsRawFlow.first()
         val gamepads = settingsStore.gamepadMappingsRawFlow.first()
+        val perGame = settingsStore.perGameOverridesRawFlow.first()
 
         val root = JSONObject()
         root.put("app", "JAVA EMULATOR PRO")
-        root.put("backupVersion", 1)
+        root.put("backupVersion", 2)
         root.put("exportedAt", System.currentTimeMillis())
 
         val sObj = JSONObject().apply {
@@ -214,10 +273,16 @@ class EmulatorRepository(
             put("virtualScale", settings.virtualScale.toDouble())
             put("hideVirtualOnGamepad", settings.hideVirtualOnGamepad)
             put("showFpsCounter", settings.showFpsCounter)
+            put("fastLaunch", settings.fastLaunch)
+            put("textureCacheEnabled", settings.textureCacheEnabled)
+            put("graphicsQuality", settings.graphicsQuality.key)
+            put("fpsLimit", settings.fpsLimit)
+            put("compatibilityProfile", settings.compatibilityProfile.key)
         }
         root.put("settings", sObj)
         root.put("customLayouts", JSONObject(layouts))
         root.put("gamepadMappings", JSONObject(gamepads))
+        root.put("perGameOverrides", JSONObject(perGame))
 
         val gamesArr = JSONArray()
         for (g in games) {
@@ -293,7 +358,12 @@ class EmulatorRepository(
                         virtualOpacity = sObj.optDouble("virtualOpacity", cur.virtualOpacity.toDouble()).toFloat(),
                         virtualScale = sObj.optDouble("virtualScale", cur.virtualScale.toDouble()).toFloat(),
                         hideVirtualOnGamepad = sObj.optBoolean("hideVirtualOnGamepad", cur.hideVirtualOnGamepad),
-                        showFpsCounter = sObj.optBoolean("showFpsCounter", cur.showFpsCounter)
+                        showFpsCounter = sObj.optBoolean("showFpsCounter", cur.showFpsCounter),
+                        fastLaunch = sObj.optBoolean("fastLaunch", cur.fastLaunch),
+                        textureCacheEnabled = sObj.optBoolean("textureCacheEnabled", cur.textureCacheEnabled),
+                        graphicsQuality = if (sObj.has("graphicsQuality")) GraphicsQuality.fromKey(sObj.optString("graphicsQuality")) else cur.graphicsQuality,
+                        fpsLimit = sObj.optInt("fpsLimit", cur.fpsLimit).coerceIn(15, 60),
+                        compatibilityProfile = if (sObj.has("compatibilityProfile")) CompatibilityProfile.fromKey(sObj.optString("compatibilityProfile")) else cur.compatibilityProfile
                     )
                 }
             }
@@ -302,6 +372,9 @@ class EmulatorRepository(
             }
             root.optJSONObject("gamepadMappings")?.let {
                 settingsStore.saveGamepadMappingsRaw(it.toString())
+            }
+            root.optJSONObject("perGameOverrides")?.let {
+                settingsStore.saveAllPerGameOverridesRaw(it.toString())
             }
             val gamesArr = root.optJSONArray("gamesMeta")
             if (gamesArr != null) {

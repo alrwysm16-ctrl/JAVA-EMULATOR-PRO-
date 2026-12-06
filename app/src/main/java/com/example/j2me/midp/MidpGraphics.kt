@@ -352,25 +352,46 @@ class MidpGraphics(val bitmap: Bitmap) {
         canvas.drawBitmap(img.bitmap, dx.toFloat(), dy.toFloat(), null)
     }
 
+    private val tmpSrcRect = android.graphics.Rect()
+    private val tmpDstRectF = RectF()
+    private val tmpBoundsF = RectF()
+    private val tmpMatrix = Matrix()
+    private var reusableRgbPixels: IntArray = IntArray(0)
+    private var reusableRgbBitmap: Bitmap? = null
+
     fun drawNokiaImage(img: MidpImage, x: Int, y: Int, anchor: Int, manipulation: Int) {
+        if (img.bitmap.isRecycled) return
         if (manipulation == 0) {
             drawImage(img, x, y, anchor)
             return
         }
+        hasDrawnAnyContent = true
         val flipH = (manipulation and 8192) != 0
         val flipV = (manipulation and 16384) != 0
         val rot = manipulation and 0x1FF
-        val matrix = Matrix()
+        tmpMatrix.reset()
         if (flipH || flipV) {
-            matrix.postScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
+            tmpMatrix.postScale(if (flipH) -1f else 1f, if (flipV) -1f else 1f)
         }
         if (rot == 90 || rot == 180 || rot == 270) {
-            // Nokia DirectGraphics rotates counter-clockwise
-            matrix.postRotate(-rot.toFloat())
+            tmpMatrix.postRotate(-rot.toFloat())
         }
-        val transformed = Bitmap.createBitmap(img.bitmap, 0, 0, img.width, img.height, matrix, false)
-        drawImage(MidpImage(transformed, false), x, y, anchor)
-        if (transformed !== img.bitmap) transformed.recycle()
+        tmpBoundsF.set(0f, 0f, img.width.toFloat(), img.height.toFloat())
+        tmpMatrix.mapRect(tmpBoundsF)
+        val outW = abs(tmpBoundsF.width()).toInt().coerceAtLeast(1)
+        val outH = abs(tmpBoundsF.height()).toInt().coerceAtLeast(1)
+        var dx = x + translateX
+        var dy = y + translateY
+        if ((anchor and 8) != 0) dx -= outW
+        else if ((anchor and 1) != 0) dx -= outW / 2
+        if ((anchor and 32) != 0) dy -= outH
+        else if ((anchor and 2) != 0) dy -= outH / 2
+
+        canvas.save()
+        canvas.translate(dx.toFloat() - tmpBoundsF.left, dy.toFloat() - tmpBoundsF.top)
+        canvas.concat(tmpMatrix)
+        canvas.drawBitmap(img.bitmap, 0f, 0f, null)
+        canvas.restore()
     }
 
     fun drawRegion(
@@ -384,7 +405,7 @@ class MidpGraphics(val bitmap: Bitmap) {
         yDest: Int,
         anchor: Int
     ) {
-        if (width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0 || src.bitmap.isRecycled) return
         val sx = xSrc.coerceIn(0, src.width)
         val sy = ySrc.coerceIn(0, src.height)
         val sw = width.coerceAtMost(src.width - sx)
@@ -392,10 +413,7 @@ class MidpGraphics(val bitmap: Bitmap) {
         if (sw <= 0 || sh <= 0) return
         hasDrawnAnyContent = true
 
-        val sub = Bitmap.createBitmap(src.bitmap, sx, sy, sw, sh)
         val (outW, outH) = transformedBounds(sw, sh, transform)
-        val matrix = matrixForMidpTransform(transform)
-        val transformed = if (transform == 0) sub else Bitmap.createBitmap(sub, 0, 0, sw, sh, matrix, false)
         var dx = xDest + translateX
         var dy = yDest + translateY
         if ((anchor and 8) != 0) dx -= outW
@@ -403,9 +421,22 @@ class MidpGraphics(val bitmap: Bitmap) {
         if ((anchor and 32) != 0) dy -= outH
         else if ((anchor and 2) != 0) dy -= outH / 2
 
-        canvas.drawBitmap(transformed, dx.toFloat(), dy.toFloat(), null)
-        if (transformed !== sub) transformed.recycle()
-        sub.recycle()
+        tmpSrcRect.set(sx, sy, sx + sw, sy + sh)
+        if (transform == 0) {
+            tmpDstRectF.set(dx.toFloat(), dy.toFloat(), (dx + sw).toFloat(), (dy + sh).toFloat())
+            canvas.drawBitmap(src.bitmap, tmpSrcRect, tmpDstRectF, null)
+            return
+        }
+
+        val matrix = matrixForMidpTransform(transform)
+        tmpBoundsF.set(0f, 0f, sw.toFloat(), sh.toFloat())
+        matrix.mapRect(tmpBoundsF)
+        canvas.save()
+        canvas.translate(dx.toFloat() - tmpBoundsF.left, dy.toFloat() - tmpBoundsF.top)
+        canvas.concat(matrix)
+        tmpDstRectF.set(0f, 0f, sw.toFloat(), sh.toFloat())
+        canvas.drawBitmap(src.bitmap, tmpSrcRect, tmpDstRectF, null)
+        canvas.restore()
     }
 
     fun drawRGB(
@@ -420,7 +451,11 @@ class MidpGraphics(val bitmap: Bitmap) {
     ) {
         if (width <= 0 || height <= 0 || rgbData.isEmpty()) return
         hasDrawnAnyContent = true
-        val pixels = IntArray(width * height)
+        val needed = width * height
+        if (reusableRgbPixels.size < needed) {
+            reusableRgbPixels = IntArray(needed)
+        }
+        val pixels = reusableRgbPixels
         for (row in 0 until height) {
             val rowStart = offset + row * scanlength
             val destRow = row * width
@@ -430,9 +465,13 @@ class MidpGraphics(val bitmap: Bitmap) {
                 pixels[destRow + col] = if (processAlpha) argb else (argb or 0xFF000000.toInt())
             }
         }
-        val bmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val bmp = reusableRgbBitmap?.takeIf { !it.isRecycled && it.width == width && it.height == height }
+            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                reusableRgbBitmap?.recycle()
+                reusableRgbBitmap = it
+            }
+        bmp.setPixels(pixels, 0, width, 0, 0, width, height)
         canvas.drawBitmap(bmp, (x + translateX).toFloat(), (y + translateY).toFloat(), null)
-        bmp.recycle()
     }
 
     fun drawPixelsShort(

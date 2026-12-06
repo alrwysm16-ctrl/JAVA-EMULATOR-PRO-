@@ -1,10 +1,17 @@
 package com.example.j2me.vm
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.Condition
+import java.util.concurrent.locks.ReentrantLock
+
 class VmObject(
     val className: String,
     val fields: HashMap<String, Any?> = hashMapOf(),
     var nativeObj: Any? = null
 ) {
+    val monitorLock: ReentrantLock = ReentrantLock()
+    val monitorCondition: Condition = monitorLock.newCondition()
+
     override fun toString(): String = "VmObject($className)"
 }
 
@@ -18,6 +25,9 @@ class VmArray(
     val byteData: ByteArray? = null,
     val refData: Array<Any?>? = null
 ) {
+    val monitorLock: ReentrantLock = ReentrantLock()
+    val monitorCondition: Condition = monitorLock.newCondition()
+
     fun getAt(index: Int): Any? = when {
         intData != null -> intData[index]
         byteData != null -> byteData[index].toInt()
@@ -52,10 +62,10 @@ class VmArray(
 
     companion object {
         fun primitive(atype: Int, size: Int): VmArray = when (atype) {
-            4, 8 -> VmArray("B", size, byteData = ByteArray(size)) // boolean / byte
-            5 -> VmArray("C", size, intData = IntArray(size)) // char
-            9 -> VmArray("S", size, intData = IntArray(size)) // short
-            10 -> VmArray("I", size, intData = IntArray(size)) // int
+            4, 8 -> VmArray("B", size, byteData = ByteArray(size))
+            5 -> VmArray("C", size, intData = IntArray(size))
+            9 -> VmArray("S", size, intData = IntArray(size))
+            10 -> VmArray("I", size, intData = IntArray(size))
             6 -> VmArray("F", size, floatData = FloatArray(size))
             7 -> VmArray("D", size, doubleData = DoubleArray(size))
             11 -> VmArray("J", size, longData = LongArray(size))
@@ -80,7 +90,7 @@ class VmArray(
         fun toLong(v: Any?): Long = when (v) {
             is Long -> v
             is Int -> v.toLong()
-            is Float -> v.toLong()
+            is Float -> v.toFloat().toLong()
             is Double -> v.toLong()
             else -> 0L
         }
@@ -107,76 +117,59 @@ class VmThrownException(val vmThrowable: Any?) : RuntimeException("VM Thrown: $v
 
 class VmStoppedException : RuntimeException("VM Stopped")
 
+data class ParsedDescriptor(
+    val paramCount: Int,
+    val slotTypes: CharArray,
+    val returnType: Char
+)
+
 object DescriptorParser {
-    fun parameterCount(descriptor: String): Int {
+    private val cache = ConcurrentHashMap<String, ParsedDescriptor>()
+
+    fun parse(descriptor: String): ParsedDescriptor {
+        cache[descriptor]?.let { return it }
         val end = descriptor.indexOf(')')
-        if (end <= 1) return 0
-        var idx = 1
-        var count = 0
-        while (idx < end) {
-            when (descriptor[idx]) {
-                'B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z' -> {
-                    count++
-                    idx++
-                }
-                'L' -> {
-                    count++
-                    idx = descriptor.indexOf(';', idx) + 1
-                }
-                '[' -> {
-                    while (idx < end && descriptor[idx] == '[') idx++
-                    if (descriptor[idx] == 'L') {
-                        idx = descriptor.indexOf(';', idx) + 1
-                    } else {
+        val types = if (end <= 1) {
+            CharArray(0)
+        } else {
+            val list = ArrayList<Char>(8)
+            var idx = 1
+            while (idx < end) {
+                val c = descriptor[idx]
+                when (c) {
+                    'B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z' -> {
+                        list.add(c)
                         idx++
                     }
-                    count++
-                }
-                else -> idx++
-            }
-        }
-        return count
-    }
-
-    fun isCategory2Slot(descriptor: String, paramIndex: Int): Boolean {
-        // Not needed when stack stores boxed/typed elements 1-to-1,
-        // EXCEPT local variable slots for J/D occupy 2 slots in Java bytecode!
-        return false
-    }
-
-    fun parameterSlotTypes(descriptor: String): List<Char> {
-        val end = descriptor.indexOf(')')
-        if (end <= 1) return emptyList()
-        val types = mutableListOf<Char>()
-        var idx = 1
-        while (idx < end) {
-            val c = descriptor[idx]
-            when (c) {
-                'B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z' -> {
-                    types.add(c)
-                    idx++
-                }
-                'L' -> {
-                    types.add('L')
-                    idx = descriptor.indexOf(';', idx) + 1
-                }
-                '[' -> {
-                    types.add('[')
-                    while (idx < end && descriptor[idx] == '[') idx++
-                    if (descriptor[idx] == 'L') {
-                        idx = descriptor.indexOf(';', idx) + 1
-                    } else {
-                        idx++
+                    'L' -> {
+                        list.add('L')
+                        val semi = descriptor.indexOf(';', idx)
+                        idx = if (semi >= 0) semi + 1 else end
                     }
+                    '[' -> {
+                        list.add('[')
+                        while (idx < end && descriptor[idx] == '[') idx++
+                        if (idx < end && descriptor[idx] == 'L') {
+                            val semi = descriptor.indexOf(';', idx)
+                            idx = if (semi >= 0) semi + 1 else end
+                        } else {
+                            idx++
+                        }
+                    }
+                    else -> idx++
                 }
-                else -> idx++
             }
+            list.toCharArray()
         }
-        return types
+        val ret = if (end >= 0 && end + 1 < descriptor.length) descriptor[end + 1] else 'V'
+        val parsed = ParsedDescriptor(types.size, types, ret)
+        cache[descriptor] = parsed
+        return parsed
     }
 
-    fun returnType(descriptor: String): Char {
-        val end = descriptor.indexOf(')')
-        return if (end >= 0 && end + 1 < descriptor.length) descriptor[end + 1] else 'V'
-    }
+    fun parameterCount(descriptor: String): Int = parse(descriptor).paramCount
+
+    fun parameterSlotTypes(descriptor: String): List<Char> = parse(descriptor).slotTypes.toList()
+
+    fun returnType(descriptor: String): Char = parse(descriptor).returnType
 }

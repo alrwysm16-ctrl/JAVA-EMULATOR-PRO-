@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.ExternalSiteEntity
 import com.example.data.GameEntity
@@ -90,17 +91,17 @@ fun HomeScreen(
         contentPadding = PaddingValues(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Top Header matching the neon-purple attached reference UI
+        // Top Header matching the neon-purple attached reference UI without title clipping
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
                     onClick = onOpenDrawer,
-                    modifier = Modifier.testTag("menu_drawer_btn")
+                    modifier = Modifier.size(40.dp).testTag("menu_drawer_btn")
                 ) {
                     Icon(Icons.Filled.Menu, contentDescription = "Menu", tint = MaterialTheme.colorScheme.onBackground)
                 }
@@ -108,50 +109,51 @@ fun HomeScreen(
                     painter = painterResource(R.drawable.ic_app_emblem),
                     contentDescription = strings.appTitle,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(30.dp)
                         .clip(RoundedCornerShape(8.dp))
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = strings.appTitle,
                         fontFamily = ChakraPetchFontFamily,
                         fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.titleMedium,
+                        fontSize = 15.sp,
+                        lineHeight = 18.sp,
                         color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 2
                     )
                     Text(
                         text = strings.appSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = CyberCyan,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 IconButton(
                     onClick = { showSearchBar = !showSearchBar },
-                    modifier = Modifier.testTag("home_search_btn")
+                    modifier = Modifier.size(38.dp).testTag("home_search_btn")
                 ) {
-                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.onBackground)
+                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(20.dp))
                 }
                 IconButton(
                     onClick = { onNavigate("favorites") },
-                    modifier = Modifier.testTag("home_fav_btn")
+                    modifier = Modifier.size(38.dp).testTag("home_fav_btn")
                 ) {
-                    Icon(Icons.Filled.Star, contentDescription = strings.favorites, tint = RetroGold)
+                    Icon(Icons.Filled.Star, contentDescription = strings.favorites, tint = RetroGold, modifier = Modifier.size(20.dp))
                 }
                 IconButton(
                     onClick = onImportJar,
-                    modifier = Modifier.testTag("home_import_btn")
+                    modifier = Modifier.size(38.dp).testTag("home_import_btn")
                 ) {
-                    Icon(Icons.Filled.FileDownload, contentDescription = strings.importJar, tint = MaterialTheme.colorScheme.onBackground)
+                    Icon(Icons.Filled.FileDownload, contentDescription = strings.importJar, tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(20.dp))
                 }
                 IconButton(
                     onClick = { onNavigate("settings") },
-                    modifier = Modifier.testTag("home_settings_btn")
+                    modifier = Modifier.size(38.dp).testTag("home_settings_btn")
                 ) {
-                    Icon(Icons.Filled.Settings, contentDescription = strings.emulatorSettings, tint = MaterialTheme.colorScheme.onBackground)
+                    Icon(Icons.Filled.Settings, contentDescription = strings.emulatorSettings, tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -435,24 +437,24 @@ private fun QuickNavTile(
     )
     Column(
         modifier = modifier
-            .width(96.dp)
-            .height(88.dp)
+            .widthIn(min = 108.dp, max = 148.dp)
+            .heightIn(min = 92.dp)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.94f))
             .border(1.3.dp, border, shape)
             .clickable(onClick = onClick)
-            .padding(8.dp),
+            .padding(horizontal = 10.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(26.dp))
         Spacer(Modifier.height(6.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLarge.copy(lineHeight = 16.sp),
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            maxLines = 2,
+            softWrap = true,
             textAlign = TextAlign.Center
         )
     }

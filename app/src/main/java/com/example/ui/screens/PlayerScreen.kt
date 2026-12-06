@@ -42,7 +42,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ControllerMode
 import com.example.data.ScalingMode
+import com.example.j2me.engine.CompatibilityProfile
 import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.GraphicsQuality
+import com.example.j2me.engine.PerGameOverride
 import com.example.ui.AppStrings
 import com.example.ui.MainViewModel
 import com.example.ui.components.AssistBadge
@@ -73,15 +76,27 @@ fun PlayerScreen(
     val activeGame by viewModel.activeGame.collectAsStateWithLifecycle()
     val gamepadState by viewModel.gamepadState.collectAsStateWithLifecycle()
     val layoutsMap by viewModel.customLayoutsMap.collectAsStateWithLifecycle()
+    val perGameOverrides by viewModel.perGameOverrides.collectAsStateWithLifecycle()
+
+    val currentOverride = activeGame?.id?.let { perGameOverrides[it] }
 
     var isFullscreen by remember { mutableStateOf(false) }
     var showQuickMenu by remember { mutableStateOf(false) }
+    var showPerGameDialog by remember { mutableStateOf(false) }
     var zoomFactor by remember { mutableFloatStateOf(1.0f) }
     var localScaling by remember(settings.scalingMode) { mutableStateOf(settings.scalingMode) }
     var localSmooth by remember(settings.smoothScaling) { mutableStateOf(settings.smoothScaling) }
     var localScanlines by remember(settings.scanlines) { mutableStateOf(settings.scanlines) }
     var localCrt by remember(settings.crtFilter) { mutableStateOf(settings.crtFilter) }
-    var activeMode by remember(settings.controllerMode) { mutableStateOf(settings.controllerMode) }
+    var activeMode by remember(activeGame?.id, settings.controllerMode, currentOverride?.useKeypadMode) {
+        mutableStateOf(
+            when (currentOverride?.useKeypadMode) {
+                true -> ControllerMode.NOKIA_CLASSIC
+                false -> ControllerMode.GAMEPAD
+                null -> settings.controllerMode
+            }
+        )
+    }
 
     val hasPhysicalGamepad = gamepadState.connectedDevices.isNotEmpty()
     val showVirtualButtons = !(settings.hideVirtualOnGamepad && hasPhysicalGamepad)
@@ -418,6 +433,26 @@ fun PlayerScreen(
                             label = { Text(if (strings.isArabic) "الموسيقى" else "Music") }
                         )
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                showQuickMenu = false
+                                viewModel.reloadCurrentGameResources()
+                            },
+                            modifier = Modifier.weight(1f).testTag("player_reload_resources_btn")
+                        ) {
+                            Text(if (strings.isArabic) "تحديث الموارد" else "Reload Res", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showQuickMenu = false
+                                showPerGameDialog = true
+                            },
+                            modifier = Modifier.weight(1f).testTag("player_game_settings_btn")
+                        ) {
+                            Text(if (strings.isArabic) "إعدادات اللعبة" else "Game Config", maxLines = 1)
+                        }
+                    }
                     OutlinedButton(
                         onClick = {
                             showQuickMenu = false
@@ -445,6 +480,137 @@ fun PlayerScreen(
             }
         )
     }
+
+    val editingGame = activeGame
+    if (showPerGameDialog && editingGame != null) {
+        PerGameConfigDialog(
+            gameId = editingGame.id,
+            gameTitle = editingGame.title,
+            initial = currentOverride,
+            defaultWidth = editingGame.screenWidth,
+            defaultHeight = editingGame.screenHeight,
+            defaultFps = settings.fpsLimit,
+            defaultProfile = settings.compatibilityProfile,
+            defaultQuality = settings.graphicsQuality,
+            strings = strings,
+            onDismiss = { showPerGameDialog = false },
+            onClear = {
+                viewModel.clearPerGameOverride(editingGame.id)
+                showPerGameDialog = false
+                viewModel.launchGame(editingGame)
+            },
+            onApply = { updated ->
+                viewModel.updatePerGameOverride(editingGame.id) { updated }
+                showPerGameDialog = false
+                viewModel.launchGame(editingGame, updated.width, updated.height)
+            }
+        )
+    }
+}
+
+@Composable
+private fun PerGameConfigDialog(
+    gameId: String,
+    gameTitle: String,
+    initial: PerGameOverride?,
+    defaultWidth: Int,
+    defaultHeight: Int,
+    defaultFps: Int,
+    defaultProfile: CompatibilityProfile,
+    defaultQuality: GraphicsQuality,
+    strings: AppStrings,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+    onApply: (PerGameOverride) -> Unit
+) {
+    val ar = strings.isArabic
+    var profile by remember { mutableStateOf(CompatibilityProfile.fromKey(initial?.compatibilityProfileKey ?: defaultProfile.key)) }
+    var quality by remember { mutableStateOf(GraphicsQuality.fromKey(initial?.graphicsQualityKey ?: defaultQuality.key)) }
+    var fps by remember { mutableIntStateOf(initial?.fpsLimit ?: defaultFps) }
+    var width by remember { mutableIntStateOf(initial?.width ?: defaultWidth) }
+    var height by remember { mutableIntStateOf(initial?.height ?: defaultHeight) }
+    var keypadPref by remember { mutableStateOf(initial?.useKeypadMode) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (ar) "إعدادات: $gameTitle" else "Config: $gameTitle", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(if (ar) "ملف التوافق (Device Profile)" else "Compatibility Profile", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(CompatibilityProfile.entries) { p ->
+                        FilterChip(
+                            selected = profile == p,
+                            onClick = { profile = p },
+                            label = { Text(if (ar) p.labelAr else p.labelEn, maxLines = 1) }
+                        )
+                    }
+                }
+                Text(if (ar) "حد الإطارات (FPS)" else "FPS Limit", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(30, 45, 60).forEach { f ->
+                        FilterChip(selected = fps == f, onClick = { fps = f }, label = { Text("$f FPS") })
+                    }
+                }
+                Text(if (ar) "جودة الرسوميات" else "Graphics Quality", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(GraphicsQuality.entries) { q ->
+                        FilterChip(
+                            selected = quality == q,
+                            onClick = { quality = q },
+                            label = { Text(if (ar) q.labelAr else q.labelEn, maxLines = 1) }
+                        )
+                    }
+                }
+                Text(if (ar) "دقة الشاشة لهذه اللعبة" else "Resolution", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(listOf(128 to 160, 176 to 208, 240 to 320, 320 to 240)) { (w, h) ->
+                        FilterChip(
+                            selected = width == w && height == h,
+                            onClick = { width = w; height = h },
+                            label = { Text("${w}×${h}") }
+                        )
+                    }
+                }
+                Text(if (ar) "نمط التحكم الافتراضي" else "Default Controller", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = keypadPref == null, onClick = { keypadPref = null }, label = { Text(if (ar) "تلقائي" else "Auto") })
+                    FilterChip(selected = keypadPref == true, onClick = { keypadPref = true }, label = { Text("Nokia") })
+                    FilterChip(selected = keypadPref == false, onClick = { keypadPref = false }, label = { Text("Gamepad") })
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                onApply(
+                    PerGameOverride(
+                        gameId = gameId,
+                        width = width,
+                        height = height,
+                        fpsLimit = fps,
+                        compatibilityProfileKey = profile.key,
+                        graphicsQualityKey = quality.key,
+                        useKeypadMode = keypadPref
+                    )
+                )
+            }) {
+                Text(if (ar) "تطبيق وإعادة تشغيل" else "Apply & Restart")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onClear) {
+                    Text(if (ar) "افتراضي" else "Reset", color = CoralAlert)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(if (ar) "إلغاء" else "Cancel")
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -475,10 +641,32 @@ private fun J2meDisplayViewport(
     ) {
         when (session) {
             is EmulatorSessionState.Loading -> {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(20.dp)
+                ) {
                     CircularProgressIndicator(color = CyberCyan)
+                    Spacer(Modifier.height(12.dp))
+                    if (session.gameTitle.isNotBlank()) {
+                        Text(
+                            text = session.gameTitle,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text(
+                        text = if (strings.isArabic) session.stage.labelAr else session.stage.labelEn,
+                        color = CyberCyan,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                     Spacer(Modifier.height(10.dp))
-                    Text(if (strings.isArabic) "جاري تشغيل محرك الجافا..." else "Booting J2ME VM...", color = Color.White)
+                    LinearProgressIndicator(
+                        progress = { session.stage.progress },
+                        modifier = Modifier.fillMaxWidth(0.7f),
+                        color = CyberCyan
+                    )
                 }
             }
             is EmulatorSessionState.Error -> {

@@ -1,7 +1,7 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
-import android.os.Build
+import android.os.Message
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +16,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -41,6 +43,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.ExternalSiteEntity
 import com.example.data.GameCategory
 import com.example.data.OnlineCatalogItem
+import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.DiagnosticsLogger
 import com.example.ui.AppStrings
 import com.example.ui.components.AssistBadge
 import com.example.ui.components.NeonCard
@@ -49,7 +53,7 @@ import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.RetroGold
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DownloadJavaGamesScreen(
     strings: AppStrings,
@@ -173,20 +177,24 @@ fun DownloadJavaGamesScreen(
                     Spacer(Modifier.height(6.dp))
                     AssistBadge(text = site.gameTypes, color = accent)
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Button(
                             onClick = { onOpenExternal(site.url) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f, fill = true).widthIn(min = 128.dp)
                         ) {
                             Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (strings.isArabic) "زيارة الموقع" else "Visit", maxLines = 1)
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (strings.isArabic) "زيارة الموقع" else "Visit Site", maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = { inAppWebUrl = site.url },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f, fill = true).widthIn(min = 120.dp)
                         ) {
-                            Text(if (strings.isArabic) "تصفح داخلي" else "In-App", maxLines = 1)
+                            Text(if (strings.isArabic) "تصفح داخلي" else "In-App", maxLines = 1, softWrap = false)
                         }
                         OutlinedIconButton(
                             onClick = {
@@ -437,19 +445,28 @@ fun InAppWebBrowserView(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var webReloadKey by remember(url) { mutableIntStateOf(0) }
+    var customFullscreenView by remember { mutableStateOf<View?>(null) }
+    var customFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     val scrollPositions = remember { hashMapOf<String, Int>() }
 
     BackHandler {
         val wv = webViewRef
-        if (wv != null && wv.canGoBack() && !loadError) {
-            wv.goBack()
-        } else {
-            onClose()
+        when {
+            customFullscreenView != null -> {
+                runCatching { customFullscreenCallback?.onCustomViewHidden() }
+                customFullscreenView = null
+                customFullscreenCallback = null
+            }
+            wv != null && wv.canGoBack() && !loadError -> wv.goBack()
+            else -> onClose()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { customFullscreenCallback?.onCustomViewHidden() }
+            customFullscreenView = null
+            customFullscreenCallback = null
             safeDestroyWebView(webViewRef)
             webViewRef = null
         }
@@ -590,117 +607,187 @@ fun InAppWebBrowserView(
             }
         } else {
             key(url, webReloadKey) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    onRelease = { view ->
-                        if (webViewRef === view) {
-                            webViewRef = null
-                        }
-                        safeDestroyWebView(view)
-                    },
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            // Let the hardware-accelerated window render WebView directly without an extra offscreen FBO layer
-                            setLayerType(View.LAYER_TYPE_NONE, null)
-                            isNestedScrollingEnabled = false
-                            overScrollMode = View.OVER_SCROLL_ALWAYS
-                            isVerticalScrollBarEnabled = true
-                            isHorizontalScrollBarEnabled = true
-                            isFocusable = true
-                            isFocusableInTouchMode = true
-
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        onRelease = { view ->
+                            if (webViewRef === view) {
+                                webViewRef = null
                             }
+                            safeDestroyWebView(view)
+                        },
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                setLayerType(View.LAYER_TYPE_NONE, null)
+                                isNestedScrollingEnabled = false
+                                overScrollMode = View.OVER_SCROLL_ALWAYS
+                                isVerticalScrollBarEnabled = true
+                                isHorizontalScrollBarEnabled = true
+                                isFocusable = true
+                                isFocusableInTouchMode = true
 
-                            setOnTouchListener { v, event ->
-                                if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
-                                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                                }
-                                false
-                            }
-
-                            setOnScrollChangeListener { _, _, scrollY, _, _ ->
-                                scrollPositions[currentUrl] = scrollY
-                            }
-
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                databaseEnabled = true
-                                cacheMode = WebSettings.LOAD_DEFAULT
-                                useWideViewPort = true
-                                loadWithOverviewMode = true
-                                setSupportZoom(true)
-                                builtInZoomControls = true
-                                displayZoomControls = false
-                                mediaPlaybackRequiresUserGesture = false
-                            }
-
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                    loadProgress = newProgress
-                                    isLoading = newProgress < 100
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                                 }
 
-                                override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    if (!title.isNullOrBlank()) pageTitle = title
+                                setOnTouchListener { v, event ->
+                                    if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                                    }
+                                    false
                                 }
-                            }
 
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                    val uri = request?.url ?: return false
-                                    val scheme = uri.scheme?.lowercase() ?: return false
-                                    return if (scheme == "http" || scheme == "https" || scheme == "about") {
-                                        false
-                                    } else {
-                                        onOpenExternal(uri.toString())
-                                        true
+                                setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                                    scrollPositions[currentUrl] = scrollY
+                                }
+
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    databaseEnabled = true
+                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = true
+                                    setSupportZoom(true)
+                                    builtInZoomControls = true
+                                    displayZoomControls = false
+                                    mediaPlaybackRequiresUserGesture = false
+                                    setSupportMultipleWindows(true)
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                }
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        loadProgress = newProgress
+                                        isLoading = newProgress < 100
+                                    }
+
+                                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                                        if (!title.isNullOrBlank()) pageTitle = title
+                                    }
+
+                                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                                        if (view == null) return
+                                        customFullscreenView = view
+                                        customFullscreenCallback = callback
+                                    }
+
+                                    override fun onHideCustomView() {
+                                        customFullscreenView = null
+                                        customFullscreenCallback = null
+                                    }
+
+                                    override fun onCreateWindow(
+                                        view: WebView?,
+                                        isDialog: Boolean,
+                                        isUserGesture: Boolean,
+                                        resultMsg: Message?
+                                    ): Boolean {
+                                        val hit = view?.hitTestResult
+                                        val extraUrl = hit?.extra
+                                        if (!extraUrl.isNullOrBlank() && view != null) {
+                                            view.loadUrl(extraUrl)
+                                            return false
+                                        }
+                                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                        val popup = WebView(ctx).apply {
+                                            webViewClient = object : WebViewClient() {
+                                                override fun shouldOverrideUrlLoading(
+                                                    v: WebView?,
+                                                    req: WebResourceRequest?
+                                                ): Boolean {
+                                                    val target = req?.url?.toString()
+                                                    if (!target.isNullOrBlank()) {
+                                                        this@apply.stopLoading()
+                                                        webViewRef?.loadUrl(target)
+                                                    }
+                                                    safeDestroyWebView(v)
+                                                    return true
+                                                }
+                                            }
+                                        }
+                                        transport.webView = popup
+                                        resultMsg.sendToTarget()
+                                        return true
                                     }
                                 }
 
-                                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                                    isLoading = false
-                                    if (!loadedUrl.isNullOrBlank()) currentUrl = loadedUrl
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                    val savedY = scrollPositions[currentUrl]
-                                    if (savedY != null && savedY > 0) {
-                                        view?.post { view.scrollTo(0, savedY) }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                        val uri = request?.url ?: return false
+                                        val scheme = uri.scheme?.lowercase() ?: return false
+                                        return if (scheme == "http" || scheme == "https" || scheme == "about") {
+                                            false
+                                        } else {
+                                            onOpenExternal(uri.toString())
+                                            true
+                                        }
                                     }
-                                }
 
-                                override fun onReceivedError(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                    error: WebResourceError?
-                                ) {
-                                    if (request?.isForMainFrame == true) {
+                                    override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                                         isLoading = false
-                                        loadError = true
+                                        if (!loadedUrl.isNullOrBlank()) {
+                                            currentUrl = loadedUrl
+                                            DiagnosticsLogger.log("WEB", "Loaded $loadedUrl")
+                                        }
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                        val savedY = scrollPositions[currentUrl]
+                                        if (savedY != null && savedY > 0) {
+                                            view?.post { view.scrollTo(0, savedY) }
+                                        }
                                     }
-                                }
 
-                                override fun onRenderProcessGone(
-                                    view: WebView?,
-                                    detail: RenderProcessGoneDetail?
-                                ): Boolean {
-                                    if (webViewRef === view) {
-                                        webViewRef = null
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            isLoading = false
+                                            loadError = true
+                                            DiagnosticsLogger.log("WEB", "Load error ${error?.description}", DiagnosticLogLevel.WARN)
+                                        }
                                     }
-                                    safeDestroyWebView(view)
-                                    isLoading = false
-                                    rendererCrashed = true
-                                    loadError = true
-                                    return true
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        if (webViewRef === view) {
+                                            webViewRef = null
+                                        }
+                                        safeDestroyWebView(view)
+                                        isLoading = false
+                                        rendererCrashed = true
+                                        loadError = true
+                                        DiagnosticsLogger.log("WEB", "WebView renderer crashed; recovered safely", DiagnosticLogLevel.ERROR)
+                                        return true
+                                    }
                                 }
+                                webViewRef = this
+                                DiagnosticsLogger.log("WEB", "Opening $currentUrl")
+                                loadUrl(currentUrl)
                             }
-                            webViewRef = this
-                            loadUrl(currentUrl)
+                        }
+                    )
+
+                    customFullscreenView?.let { fsView ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black)
+                        ) {
+                            AndroidView(
+                                factory = {
+                                    (fsView.parent as? ViewGroup)?.removeView(fsView)
+                                    fsView
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
                     }
-                )
+                }
             }
         }
     }
