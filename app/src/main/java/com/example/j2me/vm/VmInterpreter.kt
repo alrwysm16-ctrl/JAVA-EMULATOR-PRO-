@@ -15,7 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class VmInterpreter(
     private val classBytesMap: Map<String, ByteArray>,
-    private val vmScope: CoroutineScope
+    private val vmScope: CoroutineScope,
+    private val onFatalError: (String) -> Unit = {}
 ) {
     val loadedClasses = ConcurrentHashMap<String, ClassFile>()
     lateinit var runtime: MidpRuntime
@@ -23,10 +24,12 @@ class VmInterpreter(
     @Volatile var isPaused: Boolean = false
     @Volatile var isStopped: Boolean = false
 
+    val missingSymbols = ConcurrentHashMap.newKeySet<String>()
+
     private val eventChannel = Channel<suspend () -> Unit>(capacity = 256)
     private val repaintSignal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val threadCount = AtomicInteger(0)
-    private val maxThreads = 16
+    private val maxThreads = 24
 
     var midletInstance: VmObject? = null
 
@@ -35,16 +38,43 @@ class VmInterpreter(
             for (task in eventChannel) {
                 if (isStopped) break
                 waitIfPaused()
-                runCatching { task() }
+                try {
+                    task()
+                } catch (_: VmStoppedException) {
+                    break
+                } catch (t: Throwable) {
+                    reportVmException(t)
+                }
             }
         }
         vmScope.launch {
             for (unit in repaintSignal) {
                 if (isStopped) break
                 waitIfPaused()
-                runCatching { runtime.dispatchRepaint() }
+                try {
+                    runtime.dispatchRepaint()
+                } catch (_: VmStoppedException) {
+                    break
+                } catch (t: Throwable) {
+                    reportVmException(t)
+                }
                 delay(16L) // Cap repaint coalescing to ~60Hz max
             }
+        }
+    }
+
+    private fun reportVmException(t: Throwable) {
+        val msg = when (t) {
+            is VmThrownException -> {
+                val obj = t.vmThrowable as? VmObject
+                val detail = obj?.fields?.get("detailMessage")?.toString()
+                if (detail.isNullOrBlank()) obj?.className ?: "VM Exception" else "${obj.className}: $detail"
+            }
+            else -> t.message ?: t::class.java.simpleName
+        }
+        missingSymbols.add(msg)
+        if (!runtime.hasDrawnContent) {
+            onFatalError(msg)
         }
     }
 
@@ -63,7 +93,12 @@ class VmInterpreter(
     fun launchBackground(block: suspend () -> Unit) {
         if (!isStopped) {
             vmScope.launch {
-                runCatching { block() }
+                try {
+                    block()
+                } catch (_: VmStoppedException) {
+                } catch (t: Throwable) {
+                    reportVmException(t)
+                }
             }
         }
     }
@@ -75,7 +110,8 @@ class VmInterpreter(
             try {
                 invokeVirtualIfPresent(runnableObj, "run", "()V", emptyList())
             } catch (_: VmStoppedException) {
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                reportVmException(t)
             } finally {
                 threadCount.decrementAndGet()
             }
@@ -107,6 +143,7 @@ class VmInterpreter(
     }
 
     suspend fun loadClass(internalName: String): ClassFile? {
+        if (internalName.startsWith("[")) return null
         loadedClasses[internalName]?.let { cf ->
             ensureClinit(cf)
             return cf
@@ -121,31 +158,53 @@ class VmInterpreter(
     private suspend fun ensureClinit(cf: ClassFile) {
         if (cf.clinitExecuted) return
         cf.clinitExecuted = true
-        // Initialize ConstantValue static fields
         for (f in cf.fields) {
             if (f.isStatic) {
                 cf.staticFields[f.name] = f.constantValue ?: defaultFieldValue(f.descriptor)
             }
         }
         cf.superClass?.let { loadClass(it) }
+        for (iface in cf.interfaces) {
+            loadClass(iface)
+        }
         val clinit = cf.findMethod("<clinit>", "()V")
         if (clinit != null) {
             executeMethod(cf, clinit, emptyList())
         }
     }
 
+    private suspend fun findStaticFieldOwner(owner: String, fieldName: String): ClassFile? {
+        val visited = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(owner)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            if (!visited.add(cur)) continue
+            val cf = loadClass(cur) ?: continue
+            if (cf.staticFields.containsKey(fieldName) || cf.findField(fieldName) != null) {
+                return cf
+            }
+            cf.superClass?.let { queue.add(it) }
+            cf.interfaces.forEach { queue.add(it) }
+        }
+        return loadClass(owner)
+    }
+
     fun isInstanceOf(actualClass: String, targetClass: String): Boolean {
         if (actualClass == targetClass || targetClass == "java/lang/Object") return true
-        var cur: String? = actualClass
-        var guard = 0
-        while (cur != null && guard++ < 32) {
+        val visited = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(actualClass)
+        while (queue.isNotEmpty() && visited.size < 64) {
+            val cur = queue.removeFirst()
+            if (!visited.add(cur)) continue
             if (cur == targetClass) return true
             val cf = loadedClasses[cur]
             if (cf != null) {
-                if (cf.interfaces.contains(targetClass)) return true
-                cur = cf.superClass
+                cf.interfaces.forEach { queue.add(it) }
+                cf.superClass?.let { queue.add(it) }
             } else {
-                cur = builtInSuperClass(cur)
+                builtInSuperClass(cur)?.let { queue.add(it) }
             }
         }
         return false
@@ -154,6 +213,9 @@ class VmInterpreter(
     private fun builtInSuperClass(name: String): String? = when (name) {
         "com/nokia/mid/ui/FullCanvas" -> "javax/microedition/lcdui/Canvas"
         "javax/microedition/lcdui/game/GameCanvas" -> "javax/microedition/lcdui/Canvas"
+        "javax/microedition/lcdui/game/Sprite",
+        "javax/microedition/lcdui/game/TiledLayer" -> "javax/microedition/lcdui/game/Layer"
+        "javax/microedition/lcdui/game/Layer" -> "java/lang/Object"
         "javax/microedition/lcdui/Canvas" -> "javax/microedition/lcdui/Displayable"
         "javax/microedition/lcdui/Form",
         "javax/microedition/lcdui/List",
@@ -161,6 +223,36 @@ class VmInterpreter(
         "javax/microedition/lcdui/TextBox" -> "javax/microedition/lcdui/Screen"
         "javax/microedition/lcdui/Screen" -> "javax/microedition/lcdui/Displayable"
         "javax/microedition/lcdui/Displayable" -> "java/lang/Object"
+        "javax/microedition/lcdui/StringItem",
+        "javax/microedition/lcdui/ImageItem",
+        "javax/microedition/lcdui/TextField",
+        "javax/microedition/lcdui/Gauge",
+        "javax/microedition/lcdui/ChoiceGroup" -> "javax/microedition/lcdui/Item"
+        "javax/microedition/lcdui/Item" -> "java/lang/Object"
+        "java/io/ByteArrayInputStream",
+        "java/io/DataInputStream",
+        "java/io/FilterInputStream" -> "java/io/InputStream"
+        "java/io/BufferedReader",
+        "java/io/InputStreamReader" -> "java/io/Reader"
+        "java/io/ByteArrayOutputStream",
+        "java/io/DataOutputStream",
+        "java/io/PrintStream",
+        "java/io/FilterOutputStream" -> "java/io/OutputStream"
+        "java/lang/RuntimeException",
+        "java/io/IOException",
+        "java/io/EOFException",
+        "java/lang/InterruptedException",
+        "java/lang/ClassNotFoundException" -> "java/lang/Exception"
+        "java/lang/NullPointerException",
+        "java/lang/IllegalArgumentException",
+        "java/lang/IndexOutOfBoundsException",
+        "java/lang/ArrayIndexOutOfBoundsException",
+        "java/lang/ArithmeticException",
+        "java/lang/NumberFormatException",
+        "java/lang/SecurityException" -> "java/lang/RuntimeException"
+        "java/lang/Exception",
+        "java/lang/Error" -> "java/lang/Throwable"
+        "java/lang/Throwable" -> "java/lang/Object"
         "javax/microedition/midlet/MIDlet" -> "java/lang/Object"
         else -> if (name != "java/lang/Object") "java/lang/Object" else null
     }
@@ -174,7 +266,8 @@ class VmInterpreter(
         return instance
     }
 
-    fun newObject(className: String): VmObject {
+    suspend fun newObject(className: String): VmObject {
+        loadClass(className)
         val obj = VmObject(className)
         var cur: String? = className
         var guard = 0
@@ -206,7 +299,7 @@ class VmInterpreter(
         val actualClass = when (receiver) {
             is VmObject -> receiver.className
             is String -> "java/lang/String"
-            is VmArray -> "java/lang/Object"
+            is VmArray -> receiver.elementType
             else -> return null
         }
         return dispatchMethod(actualClass, name, desc, receiver, args, allowMissing = true)
@@ -224,6 +317,20 @@ class VmInterpreter(
         args: List<Any?>,
         allowMissing: Boolean
     ): Any? {
+        // Array virtual methods (clone, getClass, toString, equals)
+        if (startClass.startsWith("[") || receiver is VmArray) {
+            val arr = receiver as? VmArray
+            return when (name) {
+                "clone" -> arr?.cloneArray()
+                "getClass" -> VmObject("java/lang/Class", hashMapOf("name" to (arr?.elementType ?: startClass)))
+                "toString" -> arr?.toString() ?: "null"
+                "equals" -> if (receiver === args.firstOrNull()) 1 else 0
+                "hashCode" -> System.identityHashCode(receiver)
+                "notify", "notifyAll" -> Unit
+                else -> null
+            }
+        }
+
         var cur: String? = startClass
         var guard = 0
         while (cur != null && guard++ < 32) {
@@ -247,9 +354,12 @@ class VmInterpreter(
             }
         }
         if (!allowMissing) {
-            // Try fallback native
             val (handled, res) = runtime.invokeNative(startClass, name, desc, receiver, args)
             if (handled) return res
+            // Record missing non-trivial API calls for diagnostics
+            if (!startClass.startsWith("java/lang/")) {
+                missingSymbols.add("$startClass.$name$desc")
+            }
         }
         return null
     }
@@ -258,7 +368,6 @@ class VmInterpreter(
         val code = method.code
         if (code.isEmpty()) return null
         val locals = arrayOfNulls<Any?>(maxOf(method.maxLocals, args.size * 2 + 4))
-        // Populate locals according to parameter descriptor (handling J/D taking 2 slots)
         var slot = 0
         var argIdx = 0
         if (!method.isStatic && argIdx < args.size) {
@@ -273,8 +382,8 @@ class VmInterpreter(
 
         val stack = ArrayList<Any?>(method.maxStack.coerceAtLeast(16))
         fun push(v: Any?) { stack.add(v) }
-        fun pop(): Any? = stack.removeAt(stack.size - 1)
-        fun peek(): Any? = stack[stack.size - 1]
+        fun pop(): Any? = if (stack.isNotEmpty()) stack.removeAt(stack.size - 1) else null
+        fun peek(): Any? = stack.lastOrNull()
 
         var pc = 0
         var instructionCounter = 0
@@ -323,7 +432,7 @@ class VmInterpreter(
             try {
                 when (op) {
                     0x00 -> {} // nop
-                    0x01 -> push(null) // aconst_null
+                    0x01 -> push(null)
                     0x02 -> push(-1)
                     0x03 -> push(0)
                     0x04 -> push(1)
@@ -338,9 +447,9 @@ class VmInterpreter(
                     0x0D -> push(2f)
                     0x0E -> push(0.0)
                     0x0F -> push(1.0)
-                    0x10 -> push(readS1()) // bipush
-                    0x11 -> push(readS2()) // sipush
-                    0x12, 0x13, 0x14 -> { // ldc, ldc_w, ldc2_w
+                    0x10 -> push(readS1())
+                    0x11 -> push(readS2())
+                    0x12, 0x13, 0x14 -> {
                         val idx = if (op == 0x12) readU1() else readU2()
                         when (val entry = cf.constantPool[idx]) {
                             is CpEntry.IntegerVal -> push(entry.value)
@@ -358,10 +467,28 @@ class VmInterpreter(
                     0x22, 0x23, 0x24, 0x25 -> push(locals[op - 0x22])
                     0x26, 0x27, 0x28, 0x29 -> push(locals[op - 0x26])
                     0x2A, 0x2B, 0x2C, 0x2D -> push(locals[op - 0x2A])
-                    0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35 -> { // xaload
+                    0x2E, 0x2F, 0x30, 0x31, 0x32 -> {
                         val idx = VmArray.toInt(pop())
                         val arr = pop() as? VmArray
-                        push(arr?.getAt(idx))
+                        push(if (arr != null && idx in 0 until arr.size) arr.getAt(idx) else null)
+                    }
+                    0x33 -> { // baload (signed byte)
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        val v = if (arr != null && idx in 0 until arr.size) arr.byteData?.get(idx)?.toInt() ?: 0 else 0
+                        push(v)
+                    }
+                    0x34 -> { // caload (unsigned 16-bit char)
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        val v = if (arr != null && idx in 0 until arr.size) (arr.intData?.get(idx) ?: 0) and 0xFFFF else 0
+                        push(v)
+                    }
+                    0x35 -> { // saload (signed 16-bit short)
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        val v = if (arr != null && idx in 0 until arr.size) (arr.intData?.get(idx) ?: 0).toShort().toInt() else 0
+                        push(v)
                     }
                     0x36, 0x37, 0x38, 0x39, 0x3A -> locals[readU1()] = pop()
                     0x3B, 0x3C, 0x3D, 0x3E -> locals[op - 0x3B] = pop()
@@ -369,26 +496,42 @@ class VmInterpreter(
                     0x43, 0x44, 0x45, 0x46 -> locals[op - 0x43] = pop()
                     0x47, 0x48, 0x49, 0x4A -> locals[op - 0x47] = pop()
                     0x4B, 0x4C, 0x4D, 0x4E -> locals[op - 0x4B] = pop()
-                    0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56 -> { // xastore
+                    0x4F, 0x50, 0x51, 0x52, 0x53 -> {
                         val v = pop()
                         val idx = VmArray.toInt(pop())
                         val arr = pop() as? VmArray
-                        arr?.setAt(idx, v)
+                        if (arr != null && idx in 0 until arr.size) arr.setAt(idx, v)
                     }
-                    0x57 -> pop() // pop
-                    0x58 -> { // pop2
+                    0x54 -> { // bastore
+                        val v = VmArray.toInt(pop()).toByte()
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        if (arr != null && idx in 0 until arr.size) arr.byteData?.set(idx, v)
+                    }
+                    0x55 -> { // castore
+                        val v = VmArray.toInt(pop()) and 0xFFFF
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        if (arr != null && idx in 0 until arr.size) arr.intData?.set(idx, v)
+                    }
+                    0x56 -> { // sastore
+                        val v = VmArray.toInt(pop()).toShort().toInt()
+                        val idx = VmArray.toInt(pop())
+                        val arr = pop() as? VmArray
+                        if (arr != null && idx in 0 until arr.size) arr.intData?.set(idx, v)
+                    }
+                    0x57 -> pop()
+                    0x58 -> {
                         val top = pop()
                         if (top !is Long && top !is Double) pop()
                     }
-                    0x59 -> push(peek()) // dup
-                    0x5A -> { // dup_x1
-                        val v1 = pop()
-                        val v2 = pop()
+                    0x59 -> push(peek())
+                    0x5A -> {
+                        val v1 = pop(); val v2 = pop()
                         push(v1); push(v2); push(v1)
                     }
-                    0x5B -> { // dup_x2
-                        val v1 = pop()
-                        val v2 = pop()
+                    0x5B -> {
+                        val v1 = pop(); val v2 = pop()
                         if (v2 is Long || v2 is Double) {
                             push(v1); push(v2); push(v1)
                         } else {
@@ -396,7 +539,7 @@ class VmInterpreter(
                             push(v1); push(v3); push(v2); push(v1)
                         }
                     }
-                    0x5C -> { // dup2
+                    0x5C -> {
                         val v1 = pop()
                         if (v1 is Long || v1 is Double) {
                             push(v1); push(v1)
@@ -405,7 +548,7 @@ class VmInterpreter(
                             push(v2); push(v1); push(v2); push(v1)
                         }
                     }
-                    0x5D -> { // dup2_x1
+                    0x5D -> {
                         val v1 = pop()
                         if (v1 is Long || v1 is Double) {
                             val v2 = pop()
@@ -415,7 +558,7 @@ class VmInterpreter(
                             push(v2); push(v1); push(v3); push(v2); push(v1)
                         }
                     }
-                    0x5E -> { // dup2_x2
+                    0x5E -> {
                         val v1 = pop()
                         if (v1 is Long || v1 is Double) {
                             val v2 = pop()
@@ -435,7 +578,7 @@ class VmInterpreter(
                             }
                         }
                     }
-                    0x5F -> { // swap
+                    0x5F -> {
                         val v1 = pop(); val v2 = pop()
                         push(v1); push(v2)
                     }
@@ -476,7 +619,7 @@ class VmInterpreter(
                     0x81 -> { val b = VmArray.toLong(pop()); val a = VmArray.toLong(pop()); push(a or b) }
                     0x82 -> { val b = VmArray.toInt(pop()); val a = VmArray.toInt(pop()); push(a xor b) }
                     0x83 -> { val b = VmArray.toLong(pop()); val a = VmArray.toLong(pop()); push(a xor b) }
-                    0x84 -> { // iinc
+                    0x84 -> {
                         val idx = readU1()
                         val delta = readS1()
                         locals[idx] = VmArray.toInt(locals[idx]) + delta
@@ -498,29 +641,14 @@ class VmInterpreter(
                     0x92 -> push(VmArray.toInt(pop()).toChar().code)
                     0x93 -> push(VmArray.toInt(pop()).toShort().toInt())
                     // Comparisons
-                    0x94 -> {
-                        val b = VmArray.toLong(pop()); val a = VmArray.toLong(pop())
-                        push(a.compareTo(b))
-                    }
+                    0x94 -> { val b = VmArray.toLong(pop()); val a = VmArray.toLong(pop()); push(a.compareTo(b)) }
                     0x95, 0x96 -> {
                         val b = VmArray.toFloat(pop()); val a = VmArray.toFloat(pop())
-                        val res = when {
-                            a.isNaN() || b.isNaN() -> if (op == 0x96) 1 else -1
-                            a > b -> 1
-                            a < b -> -1
-                            else -> 0
-                        }
-                        push(res)
+                        push(when { a.isNaN() || b.isNaN() -> if (op == 0x96) 1 else -1; a > b -> 1; a < b -> -1; else -> 0 })
                     }
                     0x97, 0x98 -> {
                         val b = VmArray.toDouble(pop()); val a = VmArray.toDouble(pop())
-                        val res = when {
-                            a.isNaN() || b.isNaN() -> if (op == 0x98) 1 else -1
-                            a > b -> 1
-                            a < b -> -1
-                            else -> 0
-                        }
-                        push(res)
+                        push(when { a.isNaN() || b.isNaN() -> if (op == 0x98) 1 else -1; a > b -> 1; a < b -> -1; else -> 0 })
                     }
                     0x99 -> { val off = readS2(); if (VmArray.toInt(pop()) == 0) pc = opPc + off }
                     0x9A -> { val off = readS2(); if (VmArray.toInt(pop()) != 0) pc = opPc + off }
@@ -534,12 +662,12 @@ class VmInterpreter(
                     0xA2 -> { val off = readS2(); val b = VmArray.toInt(pop()); val a = VmArray.toInt(pop()); if (a >= b) pc = opPc + off }
                     0xA3 -> { val off = readS2(); val b = VmArray.toInt(pop()); val a = VmArray.toInt(pop()); if (a > b) pc = opPc + off }
                     0xA4 -> { val off = readS2(); val b = VmArray.toInt(pop()); val a = VmArray.toInt(pop()); if (a <= b) pc = opPc + off }
-                    0xA5 -> { val off = readS2(); val b = pop(); val a = pop(); if (a === b) pc = opPc + off }
-                    0xA6 -> { val off = readS2(); val b = pop(); val a = pop(); if (a !== b) pc = opPc + off }
-                    0xA7 -> { val off = readS2(); pc = opPc + off } // goto
-                    0xA8 -> { val off = readS2(); push(pc); pc = opPc + off } // jsr
-                    0xA9 -> { pc = VmArray.toInt(locals[readU1()]) } // ret
-                    0xAA -> { // tableswitch
+                    0xA5 -> { val off = readS2(); val b = pop(); val a = pop(); if (sameRef(a, b)) pc = opPc + off }
+                    0xA6 -> { val off = readS2(); val b = pop(); val a = pop(); if (!sameRef(a, b)) pc = opPc + off }
+                    0xA7 -> { val off = readS2(); pc = opPc + off }
+                    0xA8 -> { val off = readS2(); push(pc); pc = opPc + off }
+                    0xA9 -> { pc = VmArray.toInt(locals[readU1()]) }
+                    0xAA -> {
                         val pad = (4 - ((opPc + 1) % 4)) % 4
                         pc += pad
                         val def = readS4()
@@ -550,13 +678,11 @@ class VmInterpreter(
                         var target = opPc + def
                         for (i in 0 until count) {
                             val jumpOff = readS4()
-                            if (key == low + i) {
-                                target = opPc + jumpOff
-                            }
+                            if (key == low + i) target = opPc + jumpOff
                         }
                         pc = target
                     }
-                    0xAB -> { // lookupswitch
+                    0xAB -> {
                         val pad = (4 - ((opPc + 1) % 4)) % 4
                         pc += pad
                         val def = readS4()
@@ -566,43 +692,41 @@ class VmInterpreter(
                         for (i in 0 until npairs) {
                             val match = readS4()
                             val jumpOff = readS4()
-                            if (match == key) {
-                                target = opPc + jumpOff
-                            }
+                            if (match == key) target = opPc + jumpOff
                         }
                         pc = target
                     }
                     0xAC, 0xAD, 0xAE, 0xAF, 0xB0 -> return pop()
                     0xB1 -> return null
                     // Fields
-                    0xB2 -> { // getstatic
+                    0xB2 -> {
                         val (owner, fname, fdesc) = cf.getMemberRef(readU2())
-                        val targetCf = loadClass(owner)
+                        val targetCf = findStaticFieldOwner(owner, fname)
                         push(targetCf?.staticFields?.get(fname) ?: defaultFieldValue(fdesc))
                     }
-                    0xB3 -> { // putstatic
+                    0xB3 -> {
                         val (owner, fname, _) = cf.getMemberRef(readU2())
                         val v = pop()
-                        val targetCf = loadClass(owner)
+                        val targetCf = findStaticFieldOwner(owner, fname)
                         targetCf?.staticFields?.set(fname, v)
                     }
-                    0xB4 -> { // getfield
+                    0xB4 -> {
                         val (_, fname, fdesc) = cf.getMemberRef(readU2())
                         val obj = pop() as? VmObject
                         push(obj?.fields?.get(fname) ?: defaultFieldValue(fdesc))
                     }
-                    0xB5 -> { // putfield
+                    0xB5 -> {
                         val (_, fname, _) = cf.getMemberRef(readU2())
                         val v = pop()
                         val obj = pop() as? VmObject
                         obj?.fields?.set(fname, v)
                     }
                     // Invocations
-                    0xB6, 0xB7, 0xB8, 0xB9 -> { // invokevirtual, invokespecial, invokestatic, invokeinterface
+                    0xB6, 0xB7, 0xB8, 0xB9 -> {
                         val (owner, mname, mdesc) = cf.getMemberRef(readU2())
                         if (op == 0xB9) {
-                            readU1() // count
-                            readU1() // zero
+                            readU1()
+                            readU1()
                         }
                         val argCount = DescriptorParser.parameterCount(mdesc)
                         val callArgs = ArrayList<Any?>(argCount)
@@ -618,6 +742,7 @@ class VmInterpreter(
                                 val runtimeClass = when (receiver) {
                                     is VmObject -> receiver.className
                                     is String -> "java/lang/String"
+                                    is VmArray -> receiver.elementType
                                     else -> owner
                                 }
                                 dispatchMethod(runtimeClass, mname, mdesc, receiver, callArgs, allowMissing = false)
@@ -627,50 +752,48 @@ class VmInterpreter(
                             push(res)
                         }
                     }
-                    0xBB -> { // new
+                    0xBB -> {
                         val cname = cf.getClassName(readU2())
-                        loadClass(cname)
                         val obj = newObject(cname)
                         push(obj)
                     }
-                    0xBC -> { // newarray
+                    0xBC -> {
                         val atype = readU1()
                         val count = VmArray.toInt(pop()).coerceAtLeast(0)
                         push(VmArray.primitive(atype, count))
                     }
-                    0xBD -> { // anewarray
+                    0xBD -> {
                         val type = cf.getClassName(readU2())
                         val count = VmArray.toInt(pop()).coerceAtLeast(0)
                         push(VmArray.references(type, count))
                     }
-                    0xBE -> { // arraylength
+                    0xBE -> {
                         val arr = pop() as? VmArray
                         push(arr?.size ?: 0)
                     }
-                    0xBF -> { // athrow
+                    0xBF -> {
                         val thrown = pop()
                         if (!handleThrowable(opPc, thrown)) {
                             throw VmThrownException(thrown)
                         }
                     }
-                    0xC0 -> { // checkcast
-                        readU2()
+                    0xC0 -> {
+                        readU2() // checkcast pass-through
                     }
-                    0xC1 -> { // instanceof
+                    0xC1 -> {
                         val target = cf.getClassName(readU2())
                         val obj = pop()
                         val result = when (obj) {
                             null -> 0
                             is VmObject -> if (isInstanceOf(obj.className, target)) 1 else 0
-                            is String -> if (target == "java/lang/String" || target == "java/lang/Object") 1 else 0
+                            is String -> if (target == "java/lang/String" || target == "java/lang/Object" || target == "java/lang/CharSequence") 1 else 0
+                            is VmArray -> if (target == "java/lang/Object" || target.startsWith("[")) 1 else 0
                             else -> 0
                         }
                         push(result)
                     }
-                    0xC2, 0xC3 -> { // monitorenter, monitorexit
-                        pop()
-                    }
-                    0xC4 -> { // wide
+                    0xC2, 0xC3 -> pop()
+                    0xC4 -> {
                         val subOp = readU1()
                         val idx = readU2()
                         when (subOp) {
@@ -683,7 +806,7 @@ class VmInterpreter(
                             0xA9 -> pc = VmArray.toInt(locals[idx])
                         }
                     }
-                    0xC5 -> { // multianewarray
+                    0xC5 -> {
                         val type = cf.getClassName(readU2())
                         val dims = readU1()
                         val sizes = IntArray(dims)
@@ -695,7 +818,7 @@ class VmInterpreter(
                     0xC8 -> { val off = readS4(); pc = opPc + off }
                     0xC9 -> { val off = readS4(); push(pc); pc = opPc + off }
                     else -> {
-                        // Unsupported optional opcode safely ignored
+                        missingSymbols.add("Opcode 0x${op.toString(16)} in ${cf.thisClass}.${method.name}")
                     }
                 }
             } catch (ex: VmThrownException) {
@@ -705,12 +828,21 @@ class VmInterpreter(
         return null
     }
 
+    private fun sameRef(a: Any?, b: Any?): Boolean {
+        if (a === b) return true
+        if (a is String && b is VmObject && b.className == "java/lang/String") return a === b.nativeObj
+        if (b is String && a is VmObject && a.className == "java/lang/String") return b === a.nativeObj
+        return false
+    }
+
     private fun allocateMultiArray(type: String, sizes: IntArray, dim: Int): VmArray {
         val len = sizes[dim]
         if (dim == sizes.lastIndex) {
             val base = type.trimStart('[')
             return when (base) {
                 "I" -> VmArray("I", len, intData = IntArray(len))
+                "S" -> VmArray("S", len, intData = IntArray(len))
+                "C" -> VmArray("C", len, intData = IntArray(len))
                 "B", "Z" -> VmArray("B", len, byteData = ByteArray(len))
                 "J" -> VmArray("J", len, longData = LongArray(len))
                 "F" -> VmArray("F", len, floatData = FloatArray(len))
@@ -739,7 +871,6 @@ class VmInterpreter(
                     dos.write(data)
                 }
             }
-            // Serialize primitive/string static fields of loaded classes
             val primStatics = mutableListOf<Triple<String, String, Any?>>()
             for ((cname, cf) in loadedClasses) {
                 for ((fname, fval) in cf.staticFields) {
@@ -754,7 +885,6 @@ class VmInterpreter(
                 dos.writeUTF(fname)
                 writePrimitive(dos, fval)
             }
-            // Serialize MIDlet + Displayable primitive fields
             val midletPrims = collectPrimitiveFields(midletInstance)
             dos.writeInt(midletPrims.size)
             for ((fname, fval) in midletPrims) {

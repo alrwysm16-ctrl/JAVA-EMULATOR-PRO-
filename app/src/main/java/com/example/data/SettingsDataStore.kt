@@ -24,9 +24,10 @@ enum class UiThemePalette(val ar: String, val en: String, val primaryHex: Long, 
 }
 
 enum class ScalingMode(val ar: String, val en: String) {
-    KEEP_ASPECT("الحفاظ على النسبة", "Keep Aspect Ratio"),
+    KEEP_ASPECT("النسبة الأصلية", "Original Aspect Ratio"),
     PIXEL_PERFECT("بكسل مثالي", "Pixel Perfect"),
-    STRETCH_FULL("ملء الشاشة", "Fill Screen")
+    FIT_SCREEN("ملاءمة الشاشة", "Fit Screen"),
+    STRETCH_FULL("ملء الشاشة", "Stretch")
 }
 
 data class EmulatorSettings(

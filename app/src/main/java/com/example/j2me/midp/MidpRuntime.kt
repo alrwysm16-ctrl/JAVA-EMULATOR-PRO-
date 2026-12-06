@@ -6,13 +6,102 @@ import com.example.j2me.vm.VmArray
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
 import com.example.j2me.vm.VmStoppedException
+import com.example.j2me.vm.VmThrownException
 import kotlinx.coroutines.delay
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.nio.charset.Charset
+import java.util.Calendar
+import java.util.Date
 import java.util.Random
+import java.util.TimeZone
 import kotlin.math.*
+
+private open class GameLayerState(
+    var x: Int = 0,
+    var y: Int = 0,
+    var width: Int = 0,
+    var height: Int = 0,
+    var visible: Boolean = true
+)
+
+private class SpriteState(
+    var image: MidpImage,
+    val frameWidth: Int,
+    val frameHeight: Int
+) : GameLayerState(0, 0, frameWidth, frameHeight, true) {
+    val cols = (image.width / frameWidth.coerceAtLeast(1)).coerceAtLeast(1)
+    val rows = (image.height / frameHeight.coerceAtLeast(1)).coerceAtLeast(1)
+    val rawFrameCount = (cols * rows).coerceAtLeast(1)
+    var sequence: IntArray = IntArray(rawFrameCount) { it }
+    var seqIndex: Int = 0
+    var transform: Int = 0
+    var refX: Int = 0
+    var refY: Int = 0
+    var collX: Int = 0
+    var collY: Int = 0
+    var collW: Int = frameWidth
+    var collH: Int = frameHeight
+
+    fun currentRawFrame(): Int = sequence.getOrElse(seqIndex) { 0 }.coerceIn(0, rawFrameCount - 1)
+
+    fun paint(g: MidpGraphics) {
+        if (!visible) return
+        val raw = currentRawFrame()
+        val sx = (raw % cols) * frameWidth
+        val sy = (raw / cols) * frameHeight
+        g.drawRegion(image, sx, sy, frameWidth, frameHeight, transform, x, y, 20)
+    }
+}
+
+private class TiledLayerState(
+    val columns: Int,
+    val rows: Int,
+    var image: MidpImage,
+    val tileWidth: Int,
+    val tileHeight: Int
+) : GameLayerState(0, 0, columns * tileWidth, rows * tileHeight, true) {
+    val cells = IntArray(columns * rows)
+    val animatedTiles = mutableListOf<Int>() // index 0 maps to tile -1
+    val srcCols = (image.width / tileWidth.coerceAtLeast(1)).coerceAtLeast(1)
+    val srcRows = (image.height / tileHeight.coerceAtLeast(1)).coerceAtLeast(1)
+    val maxStaticTile = srcCols * srcRows
+
+    fun resolveTile(index: Int): Int {
+        return when {
+            index == 0 -> 0
+            index > 0 -> index
+            else -> animatedTiles.getOrElse(-index - 1) { 0 }
+        }
+    }
+
+    fun paint(g: MidpGraphics) {
+        if (!visible) return
+        for (r in 0 until rows) {
+            for (c in 0 until columns) {
+                var tile = resolveTile(cells[r * columns + c])
+                if (tile <= 0 || tile > maxStaticTile) continue
+                tile -= 1
+                val sx = (tile % srcCols) * tileWidth
+                val sy = (tile / srcCols) * tileHeight
+                g.drawRegion(image, sx, sy, tileWidth, tileHeight, 0, x + c * tileWidth, y + r * tileHeight, 20)
+            }
+        }
+    }
+}
+
+private class LayerManagerState {
+    val layers = mutableListOf<VmObject>()
+    var viewX = 0
+    var viewY = 0
+    var viewW = Int.MAX_VALUE
+    var viewH = Int.MAX_VALUE
+}
 
 class MidpRuntime(
     val interpreter: VmInterpreter,
@@ -32,30 +121,59 @@ class MidpRuntime(
     @Volatile
     var keyStatesBitmask: Int = 0
 
+    @Volatile
+    var hasDrawnContent: Boolean = false
+
     private val screenBitmap: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
     private val offscreenBitmap: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
     private val frameLock = Any()
 
     private val timers = mutableListOf<Boolean>()
 
+    internal fun asJavaString(v: Any?): String? = when (v) {
+        is String -> v
+        is VmObject -> (v.nativeObj as? String) ?: (v.fields["_str"] as? String)
+        else -> null
+    }
+
+    private fun asInputStream(v: Any?): InputStream? = when (v) {
+        is VmObject -> v.nativeObj as? InputStream
+        is InputStream -> v
+        else -> null
+    }
+
+    private fun lookupResource(rawPath: String): ByteArray? {
+        val clean = rawPath.trimStart('/')
+        return resources[rawPath]
+            ?: resources[clean]
+            ?: resources["/$clean"]
+            ?: resources.entries.firstOrNull { it.key.equals(clean, ignoreCase = true) || it.key.equals("/$clean", ignoreCase = true) }?.value
+    }
+
     suspend fun dispatchRepaint() {
         val disp = currentDisplayable ?: return
         if (interpreter.isStopped) return
-        val gObj = VmObject("javax/microedition/lcdui/Graphics", nativeObj = MidpGraphics(offscreenBitmap))
-        if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
+        val midpGraphics = MidpGraphics(offscreenBitmap)
+        val gObj = VmObject("javax/microedition/lcdui/Graphics", nativeObj = midpGraphics)
+        val isCanvas = interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")
+        if (isCanvas) {
             interpreter.invokeVirtualIfPresent(disp, "paint", "(Ljavax/microedition/lcdui/Graphics;)V", listOf(gObj))
         } else {
-            renderHighLevelDisplayable(disp, gObj.nativeObj as MidpGraphics)
+            renderHighLevelDisplayable(disp, midpGraphics)
         }
-        synchronized(frameLock) {
-            val c = android.graphics.Canvas(screenBitmap)
-            c.drawBitmap(offscreenBitmap, 0f, 0f, null)
-            onFrameReady(screenBitmap.copy(Bitmap.Config.ARGB_8888, false))
+        if (midpGraphics.hasDrawnAnyContent || !isCanvas) {
+            hasDrawnContent = true
+            synchronized(frameLock) {
+                val c = android.graphics.Canvas(screenBitmap)
+                c.drawBitmap(offscreenBitmap, 0f, 0f, null)
+                onFrameReady(screenBitmap.copy(Bitmap.Config.ARGB_8888, false))
+            }
         }
     }
 
     fun flushGameCanvas(canvasObj: VmObject) {
         val g = canvasObj.nativeObj as? MidpGraphics ?: return
+        hasDrawnContent = true
         synchronized(frameLock) {
             val c = android.graphics.Canvas(screenBitmap)
             c.drawBitmap(g.bitmap, 0f, 0f, null)
@@ -69,28 +187,35 @@ class MidpRuntime(
         g.setColor(0x9D4EDD)
         g.fillRect(0, 0, screenWidth, 26)
         g.setColor(0xFFFFFF)
-        val title = disp.fields["title"] as? String ?: "JAVA EMULATOR PRO"
+        val title = asJavaString(disp.fields["title"]) ?: "JAVA EMULATOR PRO"
         g.drawString(title, 6, 5, 20)
 
         val items = (disp.nativeObj as? MutableList<*>) ?: emptyList<Any?>()
+        val selected = disp.fields["selectedIndex"] as? Int ?: 0
         var y = 34
         for ((idx, item) in items.withIndex()) {
-            if (y > screenHeight - 24) break
+            if (y > screenHeight - 28) break
             val label = when (item) {
-                is VmObject -> (item.fields["label"] as? String ?: "") + " " + (item.fields["text"] as? String ?: "")
-                is String -> item
-                else -> item?.toString() ?: ""
+                is VmObject -> ((asJavaString(item.fields["label"]) ?: "") + " " + (asJavaString(item.fields["text"]) ?: "")).trim()
+                else -> asJavaString(item) ?: item?.toString() ?: ""
             }.trim()
-            if (idx == (disp.fields["selectedIndex"] as? Int ?: 0)) {
+            if (idx == selected) {
                 g.setColor(0x3C1E70)
                 g.fillRect(4, y - 2, screenWidth - 8, 20)
-                g.setColor(0xE0AAFF)
+                g.setColor(0xFFFFFF)
             } else {
-                g.setColor(0xE2D9F3)
+                g.setColor(0xD1D5DB)
             }
             g.drawString(label, 8, y, 20)
             y += 22
         }
+
+        // Draw softkey bar for high-level screens
+        g.setColor(0x1D1138)
+        g.fillRect(0, screenHeight - 22, screenWidth, 22)
+        g.setColor(0xFFFFFF)
+        g.drawString("OK", 6, screenHeight - 18, 20)
+        g.drawString("BACK", screenWidth - 6, screenHeight - 18, 24)
     }
 
     fun handleKeyDown(keyCode: Int) {
@@ -100,7 +225,23 @@ class MidpRuntime(
         if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
             interpreter.postVmTask {
                 interpreter.invokeVirtualIfPresent(disp, "keyPressed", "(I)V", listOf(keyCode))
+                if (keyCode == -6 || keyCode == -7) {
+                    dispatchSoftkeyCommandIfNoCanvasHandler(disp, keyCode)
+                }
             }
+        } else {
+            handleHighLevelKeyDown(disp, keyCode)
+        }
+    }
+
+    fun handleKeyRepeat(keyCode: Int) {
+        val disp = currentDisplayable ?: return
+        if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
+            interpreter.postVmTask {
+                interpreter.invokeVirtualIfPresent(disp, "keyRepeated", "(I)V", listOf(keyCode))
+            }
+        } else if (keyCode == -1 || keyCode == -2 || keyCode == 50 || keyCode == 56) {
+            handleHighLevelKeyDown(disp, keyCode)
         }
     }
 
@@ -115,11 +256,61 @@ class MidpRuntime(
         }
     }
 
+    private fun handleHighLevelKeyDown(disp: VmObject, keyCode: Int) {
+        @Suppress("UNCHECKED_CAST")
+        val items = (disp.nativeObj as? MutableList<Any?>) ?: mutableListOf()
+        val cur = (disp.fields["selectedIndex"] as? Int) ?: 0
+        when (keyCode) {
+            -1, 50 -> {
+                if (items.isNotEmpty()) {
+                    disp.fields["selectedIndex"] = (cur - 1).coerceAtLeast(0)
+                    interpreter.postRepaint()
+                }
+            }
+            -2, 56 -> {
+                if (items.isNotEmpty()) {
+                    disp.fields["selectedIndex"] = (cur + 1).coerceAtMost(items.size - 1)
+                    interpreter.postRepaint()
+                }
+            }
+            -5, 53, 10, -6, -7 -> {
+                interpreter.postVmTask {
+                    dispatchSoftkeyCommandIfNoCanvasHandler(disp, keyCode)
+                }
+            }
+        }
+    }
+
+    private suspend fun dispatchSoftkeyCommandIfNoCanvasHandler(disp: VmObject, keyCode: Int) {
+        val listener = disp.fields["_commandListener"] as? VmObject ?: return
+        @Suppress("UNCHECKED_CAST")
+        val cmds = disp.fields["_commands"] as? List<VmObject> ?: emptyList()
+        val cmd = when {
+            keyCode == -7 -> cmds.firstOrNull { (it.fields["type"] as? Int) in listOf(2, 3, 7) } ?: cmds.lastOrNull()
+            else -> cmds.firstOrNull { (it.fields["type"] as? Int) !in listOf(2, 3, 7) } ?: cmds.firstOrNull()
+        } ?: return
+        interpreter.invokeVirtualIfPresent(
+            listener,
+            "commandAction",
+            "(Ljavax/microedition/lcdui/Command;Ljavax/microedition/lcdui/Displayable;)V",
+            listOf(cmd, disp)
+        )
+    }
+
     fun handlePointerDown(x: Int, y: Int) {
         val disp = currentDisplayable ?: return
         if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
             interpreter.postVmTask {
                 interpreter.invokeVirtualIfPresent(disp, "pointerPressed", "(II)V", listOf(x, y))
+            }
+        }
+    }
+
+    fun handlePointerDrag(x: Int, y: Int) {
+        val disp = currentDisplayable ?: return
+        if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
+            interpreter.postVmTask {
+                interpreter.invokeVirtualIfPresent(disp, "pointerDragged", "(II)V", listOf(x, y))
             }
         }
     }
@@ -147,15 +338,15 @@ class MidpRuntime(
     }
 
     private fun actionToBit(action: Int): Int = when (action) {
-        1 -> 1 shl 1  // UP_PRESSED = 0x0002
-        2 -> 1 shl 2  // LEFT_PRESSED = 0x0004
-        5 -> 1 shl 5  // RIGHT_PRESSED = 0x0020
-        6 -> 1 shl 6  // DOWN_PRESSED = 0x0040
-        8 -> 1 shl 8  // FIRE_PRESSED = 0x0100
-        9 -> 1 shl 9  // GAME_A_PRESSED = 0x0200
-        10 -> 1 shl 10 // GAME_B_PRESSED = 0x0400
-        11 -> 1 shl 11 // GAME_C_PRESSED = 0x0800
-        12 -> 1 shl 12 // GAME_D_PRESSED = 0x1000
+        1 -> 1 shl 1
+        2 -> 1 shl 2
+        5 -> 1 shl 5
+        6 -> 1 shl 6
+        8 -> 1 shl 8
+        9 -> 1 shl 9
+        10 -> 1 shl 10
+        11 -> 1 shl 11
+        12 -> 1 shl 12
         else -> 0
     }
 
@@ -165,10 +356,6 @@ class MidpRuntime(
         runCatching { offscreenBitmap.recycle() }
     }
 
-    /**
-     * Handles native CLDC / MIDP / Nokia method calls.
-     * Returns Pair(handled: Boolean, returnValue: Any?)
-     */
     suspend fun invokeNative(
         owner: String,
         name: String,
@@ -180,13 +367,25 @@ class MidpRuntime(
         if (owner == "java/lang/Object") {
             return when (name) {
                 "<init>" -> true to Unit
-                "getClass" -> true to VmObject("java/lang/Class", hashMapOf("name" to ((receiver as? VmObject)?.className ?: "java/lang/Object")))
-                "toString" -> true to (receiver?.toString() ?: "null")
-                "hashCode" -> true to System.identityHashCode(receiver)
-                "equals" -> true to (if (receiver === args.firstOrNull()) 1 else 0)
+                "getClass" -> {
+                    val cname = (receiver as? VmObject)?.className ?: when (receiver) {
+                        is String -> "java/lang/String"
+                        is VmArray -> "[${receiver.elementType}"
+                        else -> "java/lang/Object"
+                    }
+                    true to VmObject("java/lang/Class", hashMapOf("name" to cname))
+                }
+                "toString" -> true to (asJavaString(receiver) ?: receiver?.toString() ?: "null")
+                "hashCode" -> true to (asJavaString(receiver)?.hashCode() ?: System.identityHashCode(receiver))
+                "equals" -> {
+                    val ls = asJavaString(receiver)
+                    val rs = asJavaString(args.firstOrNull())
+                    val eq = if (ls != null && rs != null) ls == rs else receiver === args.firstOrNull()
+                    true to (if (eq) 1 else 0)
+                }
                 "notify", "notifyAll" -> true to Unit
                 "wait" -> {
-                    val ms = if (args.isNotEmpty()) VmArray.toLong(args[0]).coerceAtLeast(1L) else 50L
+                    val ms = if (args.isNotEmpty()) VmArray.toLong(args[0]).coerceAtLeast(1L) else 40L
                     interpreter.cooperativeSleep(ms.coerceAtMost(200L))
                     true to Unit
                 }
@@ -198,73 +397,169 @@ class MidpRuntime(
         if (owner == "java/lang/Class") {
             val clsObj = receiver as? VmObject
             return when (name) {
-                "getResourceAsStream" -> {
-                    val path = args.firstOrNull() as? String ?: return true to null
-                    val bytes = resources[path] ?: resources[path.trimStart('/')] ?: resources["/${path.trimStart('/')}"]
-                    if (bytes == null) true to null
-                    else true to VmObject("java/io/ByteArrayInputStream", nativeObj = ByteArrayInputStream(bytes))
+                "forName" -> {
+                    val n = asJavaString(args.firstOrNull())?.replace('.', '/') ?: ""
+                    true to VmObject("java/lang/Class", hashMapOf("name" to n))
                 }
-                "getName" -> true to (clsObj?.fields?.get("name") as? String ?: "")
+                "getResourceAsStream" -> {
+                    val path = asJavaString(args.firstOrNull()) ?: return true to null
+                    val bytes = lookupResource(path) ?: return true to null
+                    true to VmObject("java/io/ByteArrayInputStream", nativeObj = ByteArrayInputStream(bytes))
+                }
+                "getName" -> true to ((clsObj?.fields?.get("name") as? String)?.replace('/', '.') ?: "")
+                "newInstance" -> {
+                    val n = (clsObj?.fields?.get("name") as? String)?.replace('.', '/') ?: "java/lang/Object"
+                    true to VmObject(n)
+                }
+                else -> false to null
+            }
+        }
+
+        // java/lang/Runtime
+        if (owner == "java/lang/Runtime") {
+            return when (name) {
+                "getRuntime" -> true to VmObject("java/lang/Runtime")
+                "freeMemory" -> true to Runtime.getRuntime().freeMemory()
+                "totalMemory" -> true to Runtime.getRuntime().totalMemory()
+                "gc", "exit" -> true to Unit
                 else -> false to null
             }
         }
 
         // java/lang/String
         if (owner == "java/lang/String") {
-            val s = receiver as? String
+            val s = asJavaString(receiver)
             return when (name) {
-                "<init>" -> true to Unit // handled specially on String construction if needed
+                "<init>" -> {
+                    val built = when {
+                        args.isEmpty() -> ""
+                        args[0] is String -> asJavaString(args[0]) ?: ""
+                        args[0] is VmObject -> {
+                            val obj = args[0] as VmObject
+                            asJavaString(obj) ?: (obj.nativeObj as? StringBuilder)?.toString() ?: ""
+                        }
+                        args[0] is VmArray -> {
+                            val arr = args[0] as VmArray
+                            if (arr.byteData != null) {
+                                val off = if (args.size >= 3 && args[1] is Int) VmArray.toInt(args[1]).coerceIn(0, arr.byteData.size) else 0
+                                val len = if (args.size >= 3 && args[2] is Int) VmArray.toInt(args[2]).coerceIn(0, arr.byteData.size - off) else arr.byteData.size
+                                val enc = asJavaString(args.lastOrNull())
+                                val cs = runCatching { if (enc != null) Charset.forName(enc) else Charsets.UTF_8 }.getOrDefault(Charsets.UTF_8)
+                                String(arr.byteData, off, len, cs)
+                            } else if (arr.intData != null) {
+                                val off = if (args.size >= 3) VmArray.toInt(args[1]).coerceIn(0, arr.size) else 0
+                                val len = if (args.size >= 3) VmArray.toInt(args[2]).coerceIn(0, arr.size - off) else arr.size
+                                String(CharArray(len) { arr.intData[off + it].toChar() })
+                            } else ""
+                        }
+                        else -> ""
+                    }
+                    if (receiver is VmObject) {
+                        receiver.nativeObj = built
+                        receiver.fields["_str"] = built
+                    }
+                    true to Unit
+                }
                 "length" -> true to (s?.length ?: 0)
-                "charAt" -> true to (s?.getOrNull(VmArray.toInt(args[0]))?.code ?: 0)
-                "equals" -> true to (if (s == args[0]) 1 else 0)
-                "equalsIgnoreCase" -> true to (if (s != null && s.equals(args[0] as? String, ignoreCase = true)) 1 else 0)
-                "compareTo" -> true to (s?.compareTo((args[0] as? String) ?: "") ?: -1)
+                "charAt" -> {
+                    val idx = VmArray.toInt(args[0])
+                    true to (s?.getOrNull(idx)?.code ?: 0)
+                }
+                "equals" -> {
+                    val other = asJavaString(args.firstOrNull())
+                    true to (if (s != null && s == other) 1 else 0)
+                }
+                "equalsIgnoreCase" -> {
+                    val other = asJavaString(args.firstOrNull())
+                    true to (if (s != null && other != null && s.equals(other, ignoreCase = true)) 1 else 0)
+                }
+                "compareTo" -> {
+                    val other = asJavaString(args.firstOrNull()) ?: ""
+                    true to (s?.compareTo(other) ?: -1)
+                }
                 "indexOf" -> {
                     val ch = args[0]
                     val from = if (args.size > 1) VmArray.toInt(args[1]) else 0
-                    val res = when (ch) {
-                        is Int -> s?.indexOf(ch.toChar(), from) ?: -1
-                        is String -> s?.indexOf(ch, from) ?: -1
+                    val other = asJavaString(ch)
+                    val res = when {
+                        ch is Int -> s?.indexOf(ch.toChar(), from) ?: -1
+                        other != null -> s?.indexOf(other, from) ?: -1
                         else -> -1
                     }
                     true to res
                 }
                 "lastIndexOf" -> {
                     val ch = args[0]
-                    val res = when (ch) {
-                        is Int -> s?.lastIndexOf(ch.toChar()) ?: -1
-                        is String -> s?.lastIndexOf(ch) ?: -1
+                    val other = asJavaString(ch)
+                    val res = when {
+                        ch is Int -> s?.lastIndexOf(ch.toChar()) ?: -1
+                        other != null -> s?.lastIndexOf(other) ?: -1
                         else -> -1
                     }
                     true to res
                 }
                 "substring" -> {
-                    val start = VmArray.toInt(args[0])
-                    val res = if (args.size > 1) s?.substring(start, VmArray.toInt(args[1])) else s?.substring(start)
-                    true to (res ?: "")
+                    val str = s ?: ""
+                    val start = VmArray.toInt(args[0]).coerceIn(0, str.length)
+                    val res = if (args.size > 1) {
+                        val end = VmArray.toInt(args[1]).coerceIn(start, str.length)
+                        str.substring(start, end)
+                    } else {
+                        str.substring(start)
+                    }
+                    true to res
                 }
-                "concat" -> true to ((s ?: "") + ((args[0] as? String) ?: ""))
+                "concat" -> true to ((s ?: "") + (asJavaString(args.firstOrNull()) ?: ""))
                 "trim" -> true to (s?.trim() ?: "")
                 "toLowerCase" -> true to (s?.lowercase() ?: "")
                 "toUpperCase" -> true to (s?.uppercase() ?: "")
-                "startsWith" -> true to (if (s?.startsWith((args[0] as? String) ?: "") == true) 1 else 0)
-                "endsWith" -> true to (if (s?.endsWith((args[0] as? String) ?: "") == true) 1 else 0)
+                "startsWith" -> {
+                    val prefix = asJavaString(args.getOrNull(0)) ?: ""
+                    val off = if (args.size > 1) VmArray.toInt(args[1]).coerceAtLeast(0) else 0
+                    true to (if (s?.startsWith(prefix, off) == true) 1 else 0)
+                }
+                "endsWith" -> {
+                    val suffix = asJavaString(args.getOrNull(0)) ?: ""
+                    true to (if (s?.endsWith(suffix) == true) 1 else 0)
+                }
                 "replace" -> true to (s?.replace(VmArray.toInt(args[0]).toChar(), VmArray.toInt(args[1]).toChar()) ?: "")
                 "getBytes" -> {
-                    val b = (s ?: "").toByteArray(Charsets.UTF_8)
+                    val enc = asJavaString(args.firstOrNull())
+                    val cs = runCatching { if (enc != null) Charset.forName(enc) else Charsets.UTF_8 }.getOrDefault(Charsets.UTF_8)
+                    val b = (s ?: "").toByteArray(cs)
                     true to VmArray("B", b.size, byteData = b)
+                }
+                "getChars" -> {
+                    val str = s ?: ""
+                    val srcBegin = VmArray.toInt(args[0]).coerceIn(0, str.length)
+                    val srcEnd = VmArray.toInt(args[1]).coerceIn(srcBegin, str.length)
+                    val dst = args[2] as? VmArray
+                    val dstBegin = VmArray.toInt(args[3])
+                    if (dst != null) {
+                        for (i in srcBegin until srcEnd) {
+                            val di = dstBegin + (i - srcBegin)
+                            if (di in 0 until dst.size) dst.setAt(di, str[i].code)
+                        }
+                    }
+                    true to Unit
                 }
                 "toCharArray" -> {
                     val chars = (s ?: "").toCharArray()
                     true to VmArray("C", chars.size, intData = IntArray(chars.size) { chars[it].code })
                 }
-                "toString" -> true to (s ?: "")
+                "toString", "intern" -> true to (s ?: "")
                 "valueOf" -> {
                     val v = args.firstOrNull()
-                    val res = when (v) {
-                        null -> "null"
-                        is VmArray -> if (v.intData != null) String(CharArray(v.size) { v.intData[it].toChar() }) else v.toString()
-                        else -> v.toString()
+                    val res = when {
+                        v == null -> "null"
+                        desc.startsWith("(C)") -> VmArray.toInt(v).toChar().toString()
+                        desc.startsWith("(Z)") -> (VmArray.toInt(v) != 0).toString()
+                        v is VmArray -> if (v.intData != null) {
+                            val off = if (args.size >= 3) VmArray.toInt(args[1]).coerceIn(0, v.size) else 0
+                            val len = if (args.size >= 3) VmArray.toInt(args[2]).coerceIn(0, v.size - off) else v.size
+                            String(CharArray(len) { v.intData[off + it].toChar() })
+                        } else v.toString()
+                        else -> asJavaString(v) ?: v.toString()
                     }
                     true to res
                 }
@@ -278,25 +573,60 @@ class MidpRuntime(
             val sb = (obj.nativeObj as? StringBuilder) ?: StringBuilder().also { obj.nativeObj = it }
             return when (name) {
                 "<init>" -> {
-                    if (args.isNotEmpty() && args[0] is String) {
-                        obj.nativeObj = StringBuilder(args[0] as String)
-                    } else {
-                        obj.nativeObj = StringBuilder()
-                    }
+                    val initStr = asJavaString(args.firstOrNull())
+                    obj.nativeObj = if (initStr != null) StringBuilder(initStr) else StringBuilder()
                     true to Unit
                 }
                 "append" -> {
                     val arg = args.firstOrNull()
-                    if (desc.startsWith("(C)")) sb.append(VmArray.toInt(arg).toChar())
-                    else if (desc.startsWith("(Z)")) sb.append(VmArray.toInt(arg) != 0)
-                    else sb.append(arg?.toString() ?: "null")
+                    when {
+                        desc.startsWith("(C)") -> sb.append(VmArray.toInt(arg).toChar())
+                        desc.startsWith("(Z)") -> sb.append(VmArray.toInt(arg) != 0)
+                        arg is VmArray && arg.intData != null -> {
+                            val off = if (args.size >= 3) VmArray.toInt(args[1]).coerceIn(0, arg.size) else 0
+                            val len = if (args.size >= 3) VmArray.toInt(args[2]).coerceIn(0, arg.size - off) else arg.size
+                            sb.append(CharArray(len) { arg.intData[off + it].toChar() })
+                        }
+                        else -> sb.append(asJavaString(arg) ?: arg?.toString() ?: "null")
+                    }
+                    true to obj
+                }
+                "insert" -> {
+                    val idx = VmArray.toInt(args[0]).coerceIn(0, sb.length)
+                    val v = args.getOrNull(1)
+                    sb.insert(idx, asJavaString(v) ?: v?.toString() ?: "null")
                     true to obj
                 }
                 "length" -> true to sb.length
                 "charAt" -> true to sb[VmArray.toInt(args[0])].code
-                "setLength" -> { sb.setLength(VmArray.toInt(args[0])); true to Unit }
-                "delete" -> { sb.delete(VmArray.toInt(args[0]), VmArray.toInt(args[1])); true to obj }
+                "setCharAt" -> {
+                    val idx = VmArray.toInt(args[0])
+                    if (idx in 0 until sb.length) sb.setCharAt(idx, VmArray.toInt(args[1]).toChar())
+                    true to Unit
+                }
+                "setLength" -> { sb.setLength(VmArray.toInt(args[0]).coerceAtLeast(0)); true to Unit }
+                "delete" -> { sb.delete(VmArray.toInt(args[0]).coerceIn(0, sb.length), VmArray.toInt(args[1]).coerceIn(0, sb.length)); true to obj }
+                "deleteCharAt" -> {
+                    val idx = VmArray.toInt(args[0])
+                    if (idx in 0 until sb.length) sb.deleteCharAt(idx)
+                    true to obj
+                }
                 "toString" -> true to sb.toString()
+                else -> false to null
+            }
+        }
+
+        // java/lang/Character
+        if (owner == "java/lang/Character") {
+            return when (name) {
+                "isDigit" -> true to (if (VmArray.toInt(args[0]).toChar().isDigit()) 1 else 0)
+                "isLetter" -> true to (if (VmArray.toInt(args[0]).toChar().isLetter()) 1 else 0)
+                "isWhitespace" -> true to (if (VmArray.toInt(args[0]).toChar().isWhitespace()) 1 else 0)
+                "isUpperCase" -> true to (if (VmArray.toInt(args[0]).toChar().isUpperCase()) 1 else 0)
+                "isLowerCase" -> true to (if (VmArray.toInt(args[0]).toChar().isLowerCase()) 1 else 0)
+                "toLowerCase" -> true to VmArray.toInt(args[0]).toChar().lowercaseChar().code
+                "toUpperCase" -> true to VmArray.toInt(args[0]).toChar().uppercaseChar().code
+                "digit" -> true to Character.digit(VmArray.toInt(args[0]), VmArray.toInt(args[1]))
                 else -> false to null
             }
         }
@@ -305,6 +635,8 @@ class MidpRuntime(
         if (owner == "java/lang/System") {
             return when (name) {
                 "currentTimeMillis" -> true to System.currentTimeMillis()
+                "nanoTime" -> true to System.nanoTime()
+                "identityHashCode" -> true to System.identityHashCode(args.firstOrNull())
                 "arraycopy" -> {
                     val src = args[0] as? VmArray
                     val srcPos = VmArray.toInt(args[1])
@@ -312,21 +644,28 @@ class MidpRuntime(
                     val destPos = VmArray.toInt(args[3])
                     val length = VmArray.toInt(args[4])
                     if (src != null && dest != null && length > 0) {
-                        for (i in 0 until length) {
-                            dest.setAt(destPos + i, src.getAt(srcPos + i))
+                        if (src === dest && destPos > srcPos) {
+                            for (i in (length - 1) downTo 0) {
+                                dest.setAt(destPos + i, src.getAt(srcPos + i))
+                            }
+                        } else {
+                            for (i in 0 until length) {
+                                dest.setAt(destPos + i, src.getAt(srcPos + i))
+                            }
                         }
                     }
                     true to Unit
                 }
                 "gc" -> true to Unit
                 "getProperty" -> {
-                    val key = args[0] as? String
+                    val key = asJavaString(args.firstOrNull())
                     val prop = when (key) {
-                        "microedition.platform" -> "JavaEmulatorPro/1.0"
+                        "microedition.platform" -> "NokiaN95/35.0.002"
                         "microedition.profiles" -> "MIDP-2.0"
                         "microedition.configuration" -> "CLDC-1.1"
                         "microedition.locale" -> "en-US"
                         "microedition.encoding" -> "UTF-8"
+                        "microedition.commports" -> ""
                         else -> appProperties[key]
                     }
                     true to prop
@@ -360,7 +699,14 @@ class MidpRuntime(
                 "sin" -> true to sin(VmArray.toDouble(args[0]))
                 "cos" -> true to cos(VmArray.toDouble(args[0]))
                 "tan" -> true to tan(VmArray.toDouble(args[0]))
+                "asin" -> true to asin(VmArray.toDouble(args[0]))
+                "acos" -> true to acos(VmArray.toDouble(args[0]))
+                "atan" -> true to atan(VmArray.toDouble(args[0]))
                 "atan2" -> true to atan2(VmArray.toDouble(args[0]), VmArray.toDouble(args[1]))
+                "pow" -> true to VmArray.toDouble(args[0]).pow(VmArray.toDouble(args[1]))
+                "log" -> true to ln(VmArray.toDouble(args[0]))
+                "exp" -> true to exp(VmArray.toDouble(args[0]))
+                "random" -> true to Math.random()
                 "floor" -> true to floor(VmArray.toDouble(args[0]))
                 "ceil" -> true to ceil(VmArray.toDouble(args[0]))
                 "round" -> true to if (desc.startsWith("(F)")) VmArray.toFloat(args[0]).roundToInt() else VmArray.toDouble(args[0]).roundToLong()
@@ -370,18 +716,67 @@ class MidpRuntime(
             }
         }
 
-        // java/lang/Integer / Long / Boolean / Throwable
+        // java/lang/Integer / Long / Short / Byte / Boolean / Float / Double / Throwable
         if (owner == "java/lang/Integer") {
             val obj = receiver as? VmObject
             return when (name) {
-                "<init>" -> { obj?.fields?.set("value", VmArray.toInt(args[0])); true to Unit }
+                "<init>" -> {
+                    val v = if (args[0] is Int) VmArray.toInt(args[0]) else (asJavaString(args[0])?.trim()?.toIntOrNull() ?: 0)
+                    obj?.fields?.set("value", v)
+                    true to Unit
+                }
                 "parseInt" -> {
                     val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
-                    true to ((args[0] as? String)?.trim()?.toIntOrNull(radix) ?: 0)
+                    val s = asJavaString(args[0])?.trim() ?: ""
+                    val parsed = s.toIntOrNull(radix) ?: throw VmThrownException(VmObject("java/lang/NumberFormatException", hashMapOf("detailMessage" to s)))
+                    true to parsed
                 }
-                "toString" -> true to (if (args.isNotEmpty()) VmArray.toInt(args[0]).toString() else (obj?.fields?.get("value") ?: 0).toString())
-                "intValue" -> true to (obj?.fields?.get("value") ?: 0)
-                "valueOf" -> true to VmObject("java/lang/Integer", hashMapOf("value" to VmArray.toInt(args[0])))
+                "toHexString" -> true to Integer.toHexString(VmArray.toInt(args[0]))
+                "toBinaryString" -> true to Integer.toBinaryString(VmArray.toInt(args[0]))
+                "toString" -> {
+                    val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
+                    val num = if (args.isNotEmpty()) VmArray.toInt(args[0]) else VmArray.toInt(obj?.fields?.get("value"))
+                    true to num.toString(radix.coerceIn(2, 36))
+                }
+                "intValue" -> true to VmArray.toInt(obj?.fields?.get("value"))
+                "longValue" -> true to VmArray.toInt(obj?.fields?.get("value")).toLong()
+                "valueOf" -> true to VmObject("java/lang/Integer", hashMapOf("value" to (if (args[0] is Int) VmArray.toInt(args[0]) else (asJavaString(args[0])?.trim()?.toIntOrNull() ?: 0))))
+                else -> false to null
+            }
+        }
+
+        if (owner == "java/lang/Long") {
+            val obj = receiver as? VmObject
+            return when (name) {
+                "<init>" -> { obj?.fields?.set("value", VmArray.toLong(args[0])); true to Unit }
+                "parseLong" -> {
+                    val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
+                    val s = asJavaString(args[0])?.trim() ?: "0"
+                    true to (s.toLongOrNull(radix) ?: 0L)
+                }
+                "toString" -> true to (if (args.isNotEmpty()) VmArray.toLong(args[0]).toString() else (obj?.fields?.get("value") ?: 0L).toString())
+                "longValue" -> true to VmArray.toLong(obj?.fields?.get("value"))
+                else -> false to null
+            }
+        }
+
+        if (owner == "java/lang/Boolean") {
+            val obj = receiver as? VmObject
+            return when (name) {
+                "<init>" -> { obj?.fields?.set("value", if (VmArray.toInt(args[0]) != 0) 1 else 0); true to Unit }
+                "booleanValue" -> true to (if (VmArray.toInt(obj?.fields?.get("value")) != 0) 1 else 0)
+                else -> false to null
+            }
+        }
+
+        if (owner == "java/lang/Float" || owner == "java/lang/Double") {
+            return when (name) {
+                "floatToIntBits" -> true to java.lang.Float.floatToIntBits(VmArray.toFloat(args[0]))
+                "intBitsToFloat" -> true to java.lang.Float.intBitsToFloat(VmArray.toInt(args[0]))
+                "doubleToLongBits" -> true to java.lang.Double.doubleToLongBits(VmArray.toDouble(args[0]))
+                "longBitsToDouble" -> true to java.lang.Double.longBitsToDouble(VmArray.toLong(args[0]))
+                "parseFloat" -> true to (asJavaString(args[0])?.trim()?.toFloatOrNull() ?: 0f)
+                "parseDouble" -> true to (asJavaString(args[0])?.trim()?.toDoubleOrNull() ?: 0.0)
                 else -> false to null
             }
         }
@@ -396,6 +791,7 @@ class MidpRuntime(
                 "start" -> {
                     val target = (obj?.fields?.get("target") as? VmObject) ?: obj
                     if (target != null) {
+                        obj?.fields?.set("alive", 1)
                         interpreter.spawnVmThread(target)
                     }
                     true to Unit
@@ -410,15 +806,20 @@ class MidpRuntime(
                     true to Unit
                 }
                 "currentThread" -> true to VmObject("java/lang/Thread")
+                "setPriority", "interrupt" -> true to Unit
+                "getPriority" -> true to 5
+                "isAlive" -> true to (obj?.fields?.get("alive") as? Int ?: 1)
                 else -> false to null
             }
         }
 
-        if (owner == "java/lang/Throwable" || owner == "java/lang/Exception" || owner == "java/lang/RuntimeException") {
+        if (owner == "java/lang/Throwable" || owner == "java/lang/Exception" || owner == "java/lang/RuntimeException" ||
+            owner == "java/io/IOException" || owner == "javax/microedition/rms/RecordStoreException"
+        ) {
             val obj = receiver as? VmObject
             return when (name) {
                 "<init>" -> {
-                    if (args.isNotEmpty()) obj?.fields?.set("detailMessage", args[0]?.toString())
+                    if (args.isNotEmpty()) obj?.fields?.set("detailMessage", asJavaString(args[0]) ?: args[0]?.toString())
                     true to Unit
                 }
                 "getMessage" -> true to (obj?.fields?.get("detailMessage") as? String)
@@ -449,6 +850,40 @@ class MidpRuntime(
             }
         }
 
+        // java/util/Date, Calendar, TimeZone
+        if (owner == "java/util/Date") {
+            val obj = receiver as VmObject
+            return when (name) {
+                "<init>" -> { obj.fields["time"] = if (args.isNotEmpty()) VmArray.toLong(args[0]) else System.currentTimeMillis(); true to Unit }
+                "getTime" -> true to (obj.fields["time"] as? Long ?: System.currentTimeMillis())
+                "setTime" -> { obj.fields["time"] = VmArray.toLong(args[0]); true to Unit }
+                else -> false to null
+            }
+        }
+        if (owner == "java/util/Calendar") {
+            val obj = receiver as? VmObject
+            val cal = (obj?.nativeObj as? Calendar) ?: Calendar.getInstance()
+            return when (name) {
+                "getInstance" -> true to VmObject("java/util/Calendar", nativeObj = Calendar.getInstance())
+                "get" -> true to cal.get(VmArray.toInt(args[0]))
+                "set" -> { cal.set(VmArray.toInt(args[0]), VmArray.toInt(args[1])); true to Unit }
+                "getTime" -> true to VmObject("java/util/Date", hashMapOf("time" to cal.timeInMillis))
+                "setTime" -> {
+                    val d = args[0] as? VmObject
+                    cal.time = Date((d?.fields?.get("time") as? Long) ?: System.currentTimeMillis())
+                    true to Unit
+                }
+                else -> false to null
+            }
+        }
+        if (owner == "java/util/TimeZone") {
+            return when (name) {
+                "getDefault" -> true to VmObject("java/util/TimeZone", nativeObj = TimeZone.getDefault())
+                "getID" -> true to ((receiver as? VmObject)?.nativeObj as? TimeZone ?: TimeZone.getDefault()).id
+                else -> false to null
+            }
+        }
+
         // java/util/Vector & Stack
         if (owner == "java/util/Vector" || owner == "java/util/Stack") {
             val obj = receiver as VmObject
@@ -457,12 +892,36 @@ class MidpRuntime(
             return when (name) {
                 "<init>" -> { obj.nativeObj = mutableListOf<Any?>(); true to Unit }
                 "addElement", "push" -> { list.add(args[0]); true to args[0] }
+                "pop" -> true to if (list.isNotEmpty()) list.removeAt(list.lastIndex) else null
+                "peek" -> true to list.lastOrNull()
+                "empty" -> true to (if (list.isEmpty()) 1 else 0)
                 "insertElementAt" -> { list.add(VmArray.toInt(args[1]).coerceIn(0, list.size), args[0]); true to Unit }
-                "elementAt" -> true to list.getOrNull(VmArray.toInt(args[0]))
-                "setElementAt" -> { list[VmArray.toInt(args[1])] = args[0]; true to Unit }
-                "removeElementAt" -> { list.removeAt(VmArray.toInt(args[0])); true to Unit }
+                "elementAt", "firstElement", "lastElement" -> when (name) {
+                    "firstElement" -> true to list.firstOrNull()
+                    "lastElement" -> true to list.lastOrNull()
+                    else -> true to list.getOrNull(VmArray.toInt(args[0]))
+                }
+                "setElementAt" -> {
+                    val idx = VmArray.toInt(args[1])
+                    if (idx in 0 until list.size) list[idx] = args[0]
+                    true to Unit
+                }
+                "removeElementAt" -> {
+                    val idx = VmArray.toInt(args[0])
+                    if (idx in 0 until list.size) list.removeAt(idx)
+                    true to Unit
+                }
                 "removeElement" -> true to (if (list.remove(args[0])) 1 else 0)
                 "removeAllElements" -> { list.clear(); true to Unit }
+                "copyInto" -> {
+                    val arr = args[0] as? VmArray
+                    if (arr != null) {
+                        for (i in list.indices) {
+                            if (i < arr.size) arr.setAt(i, list[i])
+                        }
+                    }
+                    true to Unit
+                }
                 "size" -> true to list.size
                 "isEmpty" -> true to (if (list.isEmpty()) 1 else 0)
                 "contains" -> true to (if (list.contains(args[0])) 1 else 0)
@@ -492,17 +951,26 @@ class MidpRuntime(
                 "get" -> true to map[args[0]]
                 "remove" -> true to map.remove(args[0])
                 "containsKey" -> true to (if (map.containsKey(args[0])) 1 else 0)
+                "contains" -> true to (if (map.containsValue(args[0])) 1 else 0)
                 "size" -> true to map.size
                 "isEmpty" -> true to (if (map.isEmpty()) 1 else 0)
                 "clear" -> { map.clear(); true to Unit }
                 "keys" -> true to VmObject("java/util/Enumeration", nativeObj = map.keys.toList().iterator())
+                "elements" -> true to VmObject("java/util/Enumeration", nativeObj = map.values.toList().iterator())
                 else -> false to null
             }
         }
 
-        // java/util/Timer
+        // java/util/Timer & TimerTask
+        if (owner == "java/util/TimerTask") {
+            val obj = receiver as? VmObject
+            return when (name) {
+                "<init>" -> true to Unit
+                "cancel" -> { obj?.fields?.set("_cancelled", 1); true to 1 }
+                else -> false to null
+            }
+        }
         if (owner == "java/util/Timer") {
-            val obj = receiver as VmObject
             return when (name) {
                 "<init>" -> true to Unit
                 "schedule", "scheduleAtFixedRate" -> {
@@ -514,7 +982,10 @@ class MidpRuntime(
                         timers.add(true)
                         interpreter.launchBackground {
                             interpreter.cooperativeSleep(delayMs)
-                            while (timers.getOrNull(idx) == true && !interpreter.isStopped) {
+                            while (timers.getOrNull(idx) == true &&
+                                (task.fields["_cancelled"] as? Int ?: 0) == 0 &&
+                                !interpreter.isStopped
+                            ) {
                                 interpreter.invokeVirtualIfPresent(task, "run", "()V", emptyList())
                                 if (periodMs <= 0L) break
                                 interpreter.cooperativeSleep(periodMs)
@@ -538,11 +1009,13 @@ class MidpRuntime(
                 "<init>" -> {
                     val arr = args.firstOrNull() as? VmArray
                     val bytes = arr?.byteData ?: ByteArray(0)
-                    obj.nativeObj = ByteArrayInputStream(bytes)
+                    val off = if (args.size >= 3) VmArray.toInt(args[1]).coerceIn(0, bytes.size) else 0
+                    val len = if (args.size >= 3) VmArray.toInt(args[2]).coerceIn(0, bytes.size - off) else bytes.size
+                    obj.nativeObj = ByteArrayInputStream(bytes, off, len)
                     true to Unit
                 }
                 "read" -> {
-                    val ins = obj.nativeObj as? ByteArrayInputStream ?: return true to -1
+                    val ins = asInputStream(obj) ?: return true to -1
                     if (args.isEmpty()) true to ins.read()
                     else {
                         val arr = args[0] as? VmArray ?: return true to -1
@@ -552,29 +1025,79 @@ class MidpRuntime(
                         true to ins.read(b, off, len)
                     }
                 }
-                "available" -> true to ((obj.nativeObj as? ByteArrayInputStream)?.available() ?: 0)
-                "close" -> { (obj.nativeObj as? ByteArrayInputStream)?.close(); true to Unit }
+                "skip" -> true to (asInputStream(obj)?.skip(VmArray.toLong(args[0])) ?: 0L)
+                "available" -> true to (asInputStream(obj)?.available() ?: 0)
+                "mark" -> { asInputStream(obj)?.mark(VmArray.toInt(args[0])); true to Unit }
+                "reset" -> { asInputStream(obj)?.reset(); true to Unit }
+                "markSupported" -> true to (if (asInputStream(obj)?.markSupported() == true) 1 else 0)
+                "close" -> { asInputStream(obj)?.close(); true to Unit }
                 else -> false to null
             }
         }
 
         if (owner == "java/io/DataInputStream") {
             val obj = receiver as VmObject
+            val dis = obj.nativeObj as? DataInputStream
             return when (name) {
                 "<init>" -> {
-                    val srcObj = args[0] as? VmObject
-                    val raw = srcObj?.nativeObj as? ByteArrayInputStream ?: ByteArrayInputStream(ByteArray(0))
+                    val raw = asInputStream(args.firstOrNull()) ?: ByteArrayInputStream(ByteArray(0))
                     obj.nativeObj = DataInputStream(raw)
                     true to Unit
                 }
-                "readByte" -> true to ((obj.nativeObj as DataInputStream).readByte().toInt())
-                "readUnsignedByte" -> true to (obj.nativeObj as DataInputStream).readUnsignedByte()
-                "readShort" -> true to (obj.nativeObj as DataInputStream).readShort().toInt()
-                "readInt" -> true to (obj.nativeObj as DataInputStream).readInt()
-                "readLong" -> true to (obj.nativeObj as DataInputStream).readLong()
-                "readBoolean" -> true to (if ((obj.nativeObj as DataInputStream).readBoolean()) 1 else 0)
-                "readUTF" -> true to (obj.nativeObj as DataInputStream).readUTF()
-                "close" -> { (obj.nativeObj as? DataInputStream)?.close(); true to Unit }
+                "read" -> {
+                    if (dis == null) true to -1
+                    else if (args.isEmpty()) true to dis.read()
+                    else {
+                        val arr = args[0] as? VmArray ?: return true to -1
+                        val b = arr.byteData ?: return true to -1
+                        val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
+                        val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
+                        true to dis.read(b, off, len)
+                    }
+                }
+                "readFully" -> {
+                    val arr = args[0] as? VmArray
+                    val b = arr?.byteData
+                    if (dis != null && b != null) {
+                        val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
+                        val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
+                        dis.readFully(b, off, len)
+                    }
+                    true to Unit
+                }
+                "skipBytes" -> true to (dis?.skipBytes(VmArray.toInt(args[0])) ?: 0)
+                "skip" -> true to (dis?.skip(VmArray.toLong(args[0])) ?: 0L)
+                "available" -> true to (dis?.available() ?: 0)
+                "readByte" -> true to (dis?.readByte()?.toInt() ?: 0)
+                "readUnsignedByte" -> true to (dis?.readUnsignedByte() ?: 0)
+                "readShort" -> true to (dis?.readShort()?.toInt() ?: 0)
+                "readUnsignedShort" -> true to (dis?.readUnsignedShort() ?: 0)
+                "readChar" -> true to (dis?.readChar()?.code ?: 0)
+                "readInt" -> true to (dis?.readInt() ?: 0)
+                "readLong" -> true to (dis?.readLong() ?: 0L)
+                "readFloat" -> true to (dis?.readFloat() ?: 0f)
+                "readDouble" -> true to (dis?.readDouble() ?: 0.0)
+                "readBoolean" -> true to (if (dis?.readBoolean() == true) 1 else 0)
+                "readUTF" -> true to (dis?.readUTF() ?: "")
+                "mark" -> { dis?.mark(VmArray.toInt(args[0])); true to Unit }
+                "reset" -> { dis?.reset(); true to Unit }
+                "close" -> { dis?.close(); true to Unit }
+                else -> false to null
+            }
+        }
+
+        if (owner == "java/io/InputStreamReader") {
+            val obj = receiver as VmObject
+            return when (name) {
+                "<init>" -> {
+                    val ins = asInputStream(args.firstOrNull()) ?: ByteArrayInputStream(ByteArray(0))
+                    val enc = asJavaString(args.getOrNull(1))
+                    val cs = runCatching { if (enc != null) Charset.forName(enc) else Charsets.UTF_8 }.getOrDefault(Charsets.UTF_8)
+                    obj.nativeObj = BufferedReader(InputStreamReader(ins, cs))
+                    true to Unit
+                }
+                "read" -> true to ((obj.nativeObj as? BufferedReader)?.read() ?: -1)
+                "close" -> { (obj.nativeObj as? BufferedReader)?.close(); true to Unit }
                 else -> false to null
             }
         }
@@ -599,13 +1122,16 @@ class MidpRuntime(
                     val b = baos.toByteArray()
                     true to VmArray("B", b.size, byteData = b)
                 }
-                "close" -> true to Unit
+                "size" -> true to baos.size()
+                "reset" -> { baos.reset(); true to Unit }
+                "flush", "close" -> true to Unit
                 else -> false to null
             }
         }
 
         if (owner == "java/io/DataOutputStream") {
             val obj = receiver as VmObject
+            val dos = obj.nativeObj as? DataOutputStream
             return when (name) {
                 "<init>" -> {
                     val outObj = args[0] as? VmObject
@@ -613,29 +1139,55 @@ class MidpRuntime(
                     obj.nativeObj = DataOutputStream(baos)
                     true to Unit
                 }
-                "writeByte" -> { (obj.nativeObj as DataOutputStream).writeByte(VmArray.toInt(args[0])); true to Unit }
-                "writeShort" -> { (obj.nativeObj as DataOutputStream).writeShort(VmArray.toInt(args[0])); true to Unit }
-                "writeInt" -> { (obj.nativeObj as DataOutputStream).writeInt(VmArray.toInt(args[0])); true to Unit }
-                "writeLong" -> { (obj.nativeObj as DataOutputStream).writeLong(VmArray.toLong(args[0])); true to Unit }
-                "writeBoolean" -> { (obj.nativeObj as DataOutputStream).writeBoolean(VmArray.toInt(args[0]) != 0); true to Unit }
-                "writeUTF" -> { (obj.nativeObj as DataOutputStream).writeUTF((args[0] as? String) ?: ""); true to Unit }
-                "close" -> { (obj.nativeObj as? DataOutputStream)?.close(); true to Unit }
+                "write" -> {
+                    val first = args[0]
+                    if (first is VmArray && first.byteData != null) {
+                        val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
+                        val len = if (args.size > 2) VmArray.toInt(args[2]) else first.byteData.size
+                        dos?.write(first.byteData, off, len)
+                    } else {
+                        dos?.write(VmArray.toInt(first))
+                    }
+                    true to Unit
+                }
+                "writeByte" -> { dos?.writeByte(VmArray.toInt(args[0])); true to Unit }
+                "writeShort" -> { dos?.writeShort(VmArray.toInt(args[0])); true to Unit }
+                "writeChar" -> { dos?.writeChar(VmArray.toInt(args[0])); true to Unit }
+                "writeInt" -> { dos?.writeInt(VmArray.toInt(args[0])); true to Unit }
+                "writeLong" -> { dos?.writeLong(VmArray.toLong(args[0])); true to Unit }
+                "writeFloat" -> { dos?.writeFloat(VmArray.toFloat(args[0])); true to Unit }
+                "writeDouble" -> { dos?.writeDouble(VmArray.toDouble(args[0])); true to Unit }
+                "writeBoolean" -> { dos?.writeBoolean(VmArray.toInt(args[0]) != 0); true to Unit }
+                "writeUTF" -> { dos?.writeUTF(asJavaString(args[0]) ?: ""); true to Unit }
+                "flush" -> { dos?.flush(); true to Unit }
+                "close" -> { dos?.close(); true to Unit }
                 else -> false to null
             }
+        }
+
+        if (owner == "java/io/PrintStream") {
+            return when (name) {
+                "<init>", "print", "println", "flush", "close" -> true to Unit
+                else -> false to null
+            }
+        }
+
+        // javax/microedition/io/Connector -> fail cleanly with IOException so offline fallback works
+        if (owner == "javax/microedition/io/Connector") {
+            throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "Network connections disabled in offline J2ME runtime")))
         }
 
         // javax/microedition/midlet/MIDlet
         if (owner == "javax/microedition/midlet/MIDlet") {
             return when (name) {
                 "<init>" -> true to Unit
-                "getAppProperty" -> true to appProperties[args[0] as? String]
+                "getAppProperty" -> true to appProperties[asJavaString(args.firstOrNull())]
                 "notifyDestroyed" -> {
                     onNotifyDestroyed()
                     interpreter.stop()
                     throw VmStoppedException()
                 }
-                "notifyPaused" -> true to Unit
-                "resumeRequest" -> true to Unit
+                "notifyPaused", "resumeRequest" -> true to Unit
                 "platformRequest" -> true to 0
                 else -> false to null
             }
@@ -649,6 +1201,7 @@ class MidpRuntime(
                     val target = if (args.size == 1) args[0] as? VmObject else args[1] as? VmObject
                     currentDisplayable = target
                     if (target != null && interpreter.isInstanceOf(target.className, "javax/microedition/lcdui/Canvas")) {
+                        interpreter.invokeVirtualIfPresent(target, "sizeChanged", "(II)V", listOf(screenWidth, screenHeight))
                         interpreter.invokeVirtualIfPresent(target, "showNotify", "()V", emptyList())
                         dispatchRepaint()
                     } else if (target != null) {
@@ -657,6 +1210,9 @@ class MidpRuntime(
                     true to Unit
                 }
                 "getCurrent" -> true to currentDisplayable
+                "isColor" -> true to 1
+                "numColors" -> true to 16777216
+                "numAlphaLevels" -> true to 256
                 "vibrate" -> {
                     val ms = VmArray.toInt(args[0])
                     onVibrate(ms)
@@ -692,7 +1248,8 @@ class MidpRuntime(
                 }
                 "getWidth" -> true to screenWidth
                 "getHeight" -> true to screenHeight
-                "setFullScreenMode" -> true to Unit
+                "isDoubleBuffered", "hasPointerEvents", "hasPointerMotionEvents", "hasRepeatEvents" -> true to 1
+                "setFullScreenMode", "sizeChanged" -> true to Unit
                 "repaint" -> {
                     interpreter.postRepaint()
                     true to Unit
@@ -709,11 +1266,15 @@ class MidpRuntime(
                         2 -> -3
                         5 -> -4
                         8 -> -5
+                        9 -> 49
+                        10 -> 51
+                        11 -> 42
+                        12 -> 35
                         else -> 0
                     }
                     true to kc
                 }
-                "getKeyName" -> true to "KEY"
+                "getKeyName" -> true to "KEY${VmArray.toInt(args.firstOrNull())}"
                 "getKeyStates" -> true to keyStatesBitmask
                 "getGraphics" -> {
                     val g = (obj?.nativeObj as? MidpGraphics) ?: MidpGraphics(Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)).also { obj?.nativeObj = it }
@@ -723,12 +1284,32 @@ class MidpRuntime(
                     if (obj != null) flushGameCanvas(obj)
                     true to Unit
                 }
-                "addCommand", "setCommandListener", "showNotify", "hideNotify", "keyPressed", "keyReleased", "keyRepeated", "pointerPressed", "pointerReleased", "paint" -> true to Unit
+                "addCommand" -> {
+                    val cmd = args.firstOrNull() as? VmObject
+                    if (obj != null && cmd != null) {
+                        @Suppress("UNCHECKED_CAST")
+                        val cmds = (obj.fields["_commands"] as? MutableList<VmObject>) ?: mutableListOf<VmObject>().also { obj.fields["_commands"] = it }
+                        cmds.add(cmd)
+                    }
+                    true to Unit
+                }
+                "removeCommand" -> {
+                    val cmd = args.firstOrNull() as? VmObject
+                    @Suppress("UNCHECKED_CAST")
+                    (obj?.fields?.get("_commands") as? MutableList<VmObject>)?.remove(cmd)
+                    true to Unit
+                }
+                "setCommandListener" -> {
+                    obj?.fields?.set("_commandListener", args.firstOrNull())
+                    true to Unit
+                }
+                "showNotify", "hideNotify", "keyPressed", "keyReleased", "keyRepeated",
+                "pointerPressed", "pointerDragged", "pointerReleased", "paint" -> true to Unit
                 else -> false to null
             }
         }
 
-        // High-level Displayable / Form / List / Alert / StringItem / Command
+        // High-level Displayable / Form / List / Alert / TextBox / Items / Command
         if (owner in listOf(
                 "javax/microedition/lcdui/Displayable",
                 "javax/microedition/lcdui/Screen",
@@ -739,35 +1320,92 @@ class MidpRuntime(
             )
         ) {
             val obj = receiver as? VmObject
+            @Suppress("UNCHECKED_CAST")
+            val list = (obj?.nativeObj as? MutableList<Any?>) ?: mutableListOf<Any?>().also { obj?.nativeObj = it }
             return when (name) {
                 "<init>" -> {
-                    if (args.isNotEmpty()) obj?.fields?.set("title", args[0] as? String ?: "")
+                    if (args.isNotEmpty()) obj?.fields?.set("title", asJavaString(args[0]) ?: "")
                     obj?.nativeObj = mutableListOf<Any?>()
                     true to Unit
                 }
                 "append" -> {
-                    @Suppress("UNCHECKED_CAST")
-                    val list = (obj?.nativeObj as? MutableList<Any?>) ?: mutableListOf<Any?>().also { obj?.nativeObj = it }
                     list.add(args[0])
                     true to (list.size - 1)
                 }
-                "setTitle" -> { obj?.fields?.set("title", args[0] as? String ?: ""); true to Unit }
+                "insert" -> {
+                    list.add(VmArray.toInt(args[0]).coerceIn(0, list.size), args[1])
+                    true to Unit
+                }
+                "delete" -> {
+                    val i = VmArray.toInt(args[0])
+                    if (i in 0 until list.size) list.removeAt(i)
+                    true to Unit
+                }
+                "deleteAll" -> { list.clear(); true to Unit }
+                "size" -> true to list.size
+                "getString" -> {
+                    val item = list.getOrNull(VmArray.toInt(args[0]))
+                    val s = (item as? VmObject)?.let { asJavaString(it.fields["label"]) ?: asJavaString(it.fields["text"]) } ?: asJavaString(item) ?: ""
+                    true to s
+                }
+                "setTitle" -> { obj?.fields?.set("title", asJavaString(args[0]) ?: ""); true to Unit }
+                "getTitle" -> true to (asJavaString(obj?.fields?.get("title")) ?: "")
+                "getWidth" -> true to screenWidth
+                "getHeight" -> true to screenHeight
                 "getSelectedIndex" -> true to (obj?.fields?.get("selectedIndex") as? Int ?: 0)
-                "addCommand", "setCommandListener", "setString", "setTimeout" -> true to Unit
+                "setSelectedIndex" -> { obj?.fields?.set("selectedIndex", VmArray.toInt(args[0])); true to Unit }
+                "isSelected" -> true to (if ((obj?.fields?.get("selectedIndex") as? Int ?: 0) == VmArray.toInt(args[0])) 1 else 0)
+                "addCommand" -> {
+                    val cmd = args.firstOrNull() as? VmObject
+                    if (obj != null && cmd != null) {
+                        @Suppress("UNCHECKED_CAST")
+                        val cmds = (obj.fields["_commands"] as? MutableList<VmObject>) ?: mutableListOf<VmObject>().also { obj.fields["_commands"] = it }
+                        cmds.add(cmd)
+                    }
+                    true to Unit
+                }
+                "removeCommand" -> {
+                    val cmd = args.firstOrNull() as? VmObject
+                    @Suppress("UNCHECKED_CAST")
+                    (obj?.fields?.get("_commands") as? MutableList<VmObject>)?.remove(cmd)
+                    true to Unit
+                }
+                "setCommandListener" -> {
+                    obj?.fields?.set("_commandListener", args.firstOrNull())
+                    true to Unit
+                }
+                "setString", "setTimeout", "setTicker", "setItemStateListener", "setSelectCommand" -> true to Unit
                 else -> false to null
             }
         }
 
-        if (owner == "javax/microedition/lcdui/StringItem" || owner == "javax/microedition/lcdui/Command") {
+        if (owner in listOf(
+                "javax/microedition/lcdui/Item",
+                "javax/microedition/lcdui/StringItem",
+                "javax/microedition/lcdui/TextField",
+                "javax/microedition/lcdui/Gauge",
+                "javax/microedition/lcdui/ChoiceGroup",
+                "javax/microedition/lcdui/ImageItem",
+                "javax/microedition/lcdui/Command"
+            )
+        ) {
             val obj = receiver as? VmObject
             return when (name) {
                 "<init>" -> {
-                    obj?.fields?.set("label", args.getOrNull(0) as? String ?: "")
-                    obj?.fields?.set("text", args.getOrNull(1) as? String ?: "")
+                    obj?.fields?.set("label", asJavaString(args.getOrNull(0)) ?: "")
+                    obj?.fields?.set("text", asJavaString(args.getOrNull(1)) ?: "")
+                    if (owner == "javax/microedition/lcdui/Command" && args.size >= 2) {
+                        obj?.fields?.set("type", VmArray.toInt(args[1]))
+                    }
                     true to Unit
                 }
-                "setText" -> { obj?.fields?.set("text", args[0] as? String ?: ""); true to Unit }
-                "getText" -> true to (obj?.fields?.get("text") as? String ?: "")
+                "setText", "setString" -> { obj?.fields?.set("text", asJavaString(args[0]) ?: ""); true to Unit }
+                "getText", "getString" -> true to (asJavaString(obj?.fields?.get("text")) ?: "")
+                "setLabel" -> { obj?.fields?.set("label", asJavaString(args[0]) ?: ""); true to Unit }
+                "getLabel" -> true to (asJavaString(obj?.fields?.get("label")) ?: "")
+                "getCommandType" -> true to (obj?.fields?.get("type") as? Int ?: 4)
+                "getPriority" -> true to 1
+                "setValue", "setLayout" -> true to Unit
                 else -> false to null
             }
         }
@@ -783,16 +1421,27 @@ class MidpRuntime(
                     val size = if (args.size >= 3) VmArray.toInt(args[2]) else VmArray.toInt(args.getOrElse(0) { 0 })
                     true to VmObject("javax/microedition/lcdui/Font", nativeObj = MidpFont(face, style, size))
                 }
-                "stringWidth" -> true to (font?.stringWidth((args[0] as? String) ?: "") ?: 0)
+                "stringWidth" -> true to (font?.stringWidth(asJavaString(args[0]) ?: "") ?: 0)
                 "substringWidth" -> {
-                    val s = (args[0] as? String) ?: ""
+                    val s = asJavaString(args[0]) ?: ""
                     val off = VmArray.toInt(args[1]).coerceIn(0, s.length)
                     val len = VmArray.toInt(args[2]).coerceIn(0, s.length - off)
                     true to (font?.stringWidth(s.substring(off, off + len)) ?: 0)
                 }
                 "charWidth" -> true to (font?.charWidth(VmArray.toInt(args[0]).toChar()) ?: 8)
+                "charsWidth" -> {
+                    val arr = (args[0] as? VmArray)?.intData
+                    val chars = arr?.let { CharArray(it.size) { idx -> it[idx].toChar() } } ?: CharArray(0)
+                    true to (font?.charsWidth(chars, VmArray.toInt(args[1]), VmArray.toInt(args[2])) ?: 0)
+                }
                 "getHeight" -> true to (font?.height ?: 14)
                 "getBaselinePosition" -> true to (font?.baselinePosition ?: 11)
+                "getFace" -> true to (font?.face ?: 0)
+                "getStyle" -> true to (font?.fontStyle ?: 0)
+                "getSize" -> true to (font?.size ?: 0)
+                "isPlain" -> true to (if ((font?.fontStyle ?: 0) == 0) 1 else 0)
+                "isBold" -> true to (if (((font?.fontStyle ?: 0) and 1) != 0) 1 else 0)
+                "isItalic" -> true to (if (((font?.fontStyle ?: 0) and 2) != 0) 1 else 0)
                 else -> false to null
             }
         }
@@ -802,26 +1451,49 @@ class MidpRuntime(
             val img = (receiver as? VmObject)?.nativeObj as? MidpImage
             return when (name) {
                 "createImage" -> {
-                    val created: MidpImage? = when {
+                    val created: MidpImage = when {
                         args.size == 2 && args[0] is Int -> {
                             val w = VmArray.toInt(args[0]).coerceAtLeast(1)
                             val h = VmArray.toInt(args[1]).coerceAtLeast(1)
                             MidpImage(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), true)
                         }
-                        args.size == 1 && args[0] is String -> {
-                            val path = args[0] as String
-                            val bytes = resources[path] ?: resources[path.trimStart('/')] ?: resources["/${path.trimStart('/')}"]
-                            val bmp = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                        args.size == 1 && asJavaString(args[0]) != null -> {
+                            val path = asJavaString(args[0])!!
+                            val bytes = lookupResource(path)
+                                ?: throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "Missing image: $path")))
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                                 ?: Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
                             MidpImage(bmp, false)
                         }
+                        args.size == 1 && asInputStream(args[0]) != null -> {
+                            val ins = asInputStream(args[0])!!
+                            val bytes = ins.readBytes()
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?: Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                            MidpImage(bmp, false)
+                        }
+                        args.size == 1 && args[0] is VmObject && (args[0] as VmObject).nativeObj is MidpImage -> {
+                            val src = (args[0] as VmObject).nativeObj as MidpImage
+                            MidpImage(src.bitmap.copy(Bitmap.Config.ARGB_8888, false), false)
+                        }
                         args.size == 3 && args[0] is VmArray -> {
                             val b = (args[0] as VmArray).byteData ?: ByteArray(0)
-                            val off = VmArray.toInt(args[1])
-                            val len = VmArray.toInt(args[2])
+                            val off = VmArray.toInt(args[1]).coerceIn(0, b.size)
+                            val len = VmArray.toInt(args[2]).coerceIn(0, b.size - off)
                             val bmp = BitmapFactory.decodeByteArray(b, off, len)
                                 ?: Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
                             MidpImage(bmp, false)
+                        }
+                        args.size == 6 && args[0] is VmObject && (args[0] as VmObject).nativeObj is MidpImage -> {
+                            val src = (args[0] as VmObject).nativeObj as MidpImage
+                            MidpImage.createTransformed(
+                                src = src,
+                                xSrc = VmArray.toInt(args[1]),
+                                ySrc = VmArray.toInt(args[2]),
+                                width = VmArray.toInt(args[3]),
+                                height = VmArray.toInt(args[4]),
+                                transform = VmArray.toInt(args[5])
+                            )
                         }
                         else -> MidpImage(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888), false)
                     }
@@ -832,10 +1504,14 @@ class MidpRuntime(
                     val w = VmArray.toInt(args[1]).coerceAtLeast(1)
                     val h = VmArray.toInt(args[2]).coerceAtLeast(1)
                     val alpha = VmArray.toInt(args[3]) != 0
-                    val colors = if (alpha) arr else IntArray(arr.size) { arr[it] or 0xFF000000.toInt() }
-                    val bmp = Bitmap.createBitmap(colors, w, h, Bitmap.Config.ARGB_8888)
+                    val pixels = IntArray(w * h) { idx ->
+                        val c = if (idx < arr.size) arr[idx] else 0
+                        if (alpha) c else (c or 0xFF000000.toInt())
+                    }
+                    val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
                     true to VmObject("javax/microedition/lcdui/Image", nativeObj = MidpImage(bmp, false))
                 }
+                "isMutable" -> true to (if (img?.isMutable == true) 1 else 0)
                 "getGraphics" -> {
                     val g = img?.getGraphics() ?: MidpGraphics(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888))
                     true to VmObject("javax/microedition/lcdui/Graphics", nativeObj = g)
@@ -843,15 +1519,234 @@ class MidpRuntime(
                 "getWidth" -> true to (img?.width ?: 0)
                 "getHeight" -> true to (img?.height ?: 0)
                 "getRGB" -> {
-                    val rgbArr = (args[0] as VmArray).intData
+                    val rgbArr = (args[0] as? VmArray)?.intData
                     val offset = VmArray.toInt(args[1])
                     val scan = VmArray.toInt(args[2])
-                    val x = VmArray.toInt(args[3])
-                    val y = VmArray.toInt(args[4])
-                    val w = VmArray.toInt(args[5])
-                    val h = VmArray.toInt(args[6])
-                    if (img != null && rgbArr != null) {
-                        img.bitmap.getPixels(rgbArr, offset, scan, x, y, w, h)
+                    val x = VmArray.toInt(args[3]).coerceIn(0, img?.width ?: 0)
+                    val y = VmArray.toInt(args[4]).coerceIn(0, img?.height ?: 0)
+                    val w = VmArray.toInt(args[5]).coerceAtMost((img?.width ?: 0) - x)
+                    val h = VmArray.toInt(args[6]).coerceAtMost((img?.height ?: 0) - y)
+                    if (img != null && rgbArr != null && w > 0 && h > 0) {
+                        val tmp = IntArray(w * h)
+                        img.bitmap.getPixels(tmp, 0, w, x, y, w, h)
+                        for (row in 0 until h) {
+                            for (col in 0 until w) {
+                                val di = offset + row * scan + col
+                                if (di in rgbArr.indices) rgbArr[di] = tmp[row * w + col]
+                            }
+                        }
+                    }
+                    true to Unit
+                }
+                else -> false to null
+            }
+        }
+
+        // javax/microedition/lcdui/game/*
+        if (owner == "javax/microedition/lcdui/game/Layer") {
+            val st = (receiver as? VmObject)?.nativeObj as? GameLayerState
+            return when (name) {
+                "setPosition" -> { st?.x = VmArray.toInt(args[0]); st?.y = VmArray.toInt(args[1]); true to Unit }
+                "move" -> { st?.let { it.x += VmArray.toInt(args[0]); it.y += VmArray.toInt(args[1]) }; true to Unit }
+                "getX" -> true to (st?.x ?: 0)
+                "getY" -> true to (st?.y ?: 0)
+                "getWidth" -> true to (st?.width ?: 0)
+                "getHeight" -> true to (st?.height ?: 0)
+                "setVisible" -> { st?.visible = VmArray.toInt(args[0]) != 0; true to Unit }
+                "isVisible" -> true to (if (st?.visible == true) 1 else 0)
+                else -> false to null
+            }
+        }
+
+        if (owner == "javax/microedition/lcdui/game/Sprite") {
+            val obj = receiver as VmObject
+            val sp = obj.nativeObj as? SpriteState
+            return when (name) {
+                "<init>" -> {
+                    val arg0 = args.getOrNull(0) as? VmObject
+                    if (arg0?.nativeObj is SpriteState) {
+                        val src = arg0.nativeObj as SpriteState
+                        obj.nativeObj = SpriteState(src.image, src.frameWidth, src.frameHeight)
+                    } else {
+                        val img = (arg0?.nativeObj as? MidpImage) ?: MidpImage(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888), false)
+                        val fw = if (args.size >= 3) VmArray.toInt(args[1]) else img.width
+                        val fh = if (args.size >= 3) VmArray.toInt(args[2]) else img.height
+                        obj.nativeObj = SpriteState(img, fw.coerceAtLeast(1), fh.coerceAtLeast(1))
+                    }
+                    true to Unit
+                }
+                "paint" -> {
+                    val g = (args[0] as? VmObject)?.nativeObj as? MidpGraphics
+                    if (g != null) sp?.paint(g)
+                    true to Unit
+                }
+                "setFrame" -> { sp?.seqIndex = VmArray.toInt(args[0]).coerceIn(0, (sp.sequence.size - 1).coerceAtLeast(0)); true to Unit }
+                "nextFrame" -> { sp?.let { it.seqIndex = (it.seqIndex + 1) % it.sequence.size.coerceAtLeast(1) }; true to Unit }
+                "prevFrame" -> { sp?.let { it.seqIndex = if (it.seqIndex > 0) it.seqIndex - 1 else (it.sequence.size - 1).coerceAtLeast(0) }; true to Unit }
+                "getFrame" -> true to (sp?.seqIndex ?: 0)
+                "getRawFrameCount" -> true to (sp?.rawFrameCount ?: 1)
+                "getFrameSequenceLength" -> true to (sp?.sequence?.size ?: 1)
+                "setFrameSequence" -> {
+                    val arr = (args[0] as? VmArray)?.intData
+                    if (sp != null) {
+                        sp.sequence = arr?.copyOf() ?: IntArray(sp.rawFrameCount) { it }
+                        sp.seqIndex = 0
+                    }
+                    true to Unit
+                }
+                "setTransform" -> { sp?.transform = VmArray.toInt(args[0]); true to Unit }
+                "defineReferencePixel" -> { sp?.refX = VmArray.toInt(args[0]); sp?.refY = VmArray.toInt(args[1]); true to Unit }
+                "setRefPixelPosition" -> { sp?.let { it.x = VmArray.toInt(args[0]) - it.refX; it.y = VmArray.toInt(args[1]) - it.refY }; true to Unit }
+                "getRefPixelX" -> true to ((sp?.x ?: 0) + (sp?.refX ?: 0))
+                "getRefPixelY" -> true to ((sp?.y ?: 0) + (sp?.refY ?: 0))
+                "defineCollisionRectangle" -> {
+                    sp?.let {
+                        it.collX = VmArray.toInt(args[0]); it.collY = VmArray.toInt(args[1])
+                        it.collW = VmArray.toInt(args[2]); it.collH = VmArray.toInt(args[3])
+                    }
+                    true to Unit
+                }
+                "collidesWith" -> {
+                    val otherObj = args[0] as? VmObject
+                    val otherSp = otherObj?.nativeObj as? GameLayerState
+                    val hit = if (sp != null && otherSp != null && sp.visible && otherSp.visible) {
+                        val ax1 = sp.x + sp.collX; val ay1 = sp.y + sp.collY
+                        val ax2 = ax1 + sp.collW; val ay2 = ay1 + sp.collH
+                        val bx1 = otherSp.x; val by1 = otherSp.y
+                        val bx2 = bx1 + otherSp.width; val by2 = by1 + otherSp.height
+                        ax1 < bx2 && ax2 > bx1 && ay1 < by2 && ay2 > by1
+                    } else false
+                    true to (if (hit) 1 else 0)
+                }
+                "setImage" -> {
+                    val img = (args[0] as? VmObject)?.nativeObj as? MidpImage
+                    if (img != null && sp != null) sp.image = img
+                    true to Unit
+                }
+                // Delegate inherited Layer methods
+                "setPosition" -> { sp?.x = VmArray.toInt(args[0]); sp?.y = VmArray.toInt(args[1]); true to Unit }
+                "move" -> { sp?.let { it.x += VmArray.toInt(args[0]); it.y += VmArray.toInt(args[1]) }; true to Unit }
+                "getX" -> true to (sp?.x ?: 0)
+                "getY" -> true to (sp?.y ?: 0)
+                "getWidth" -> true to (sp?.width ?: 0)
+                "getHeight" -> true to (sp?.height ?: 0)
+                "setVisible" -> { sp?.visible = VmArray.toInt(args[0]) != 0; true to Unit }
+                "isVisible" -> true to (if (sp?.visible == true) 1 else 0)
+                else -> false to null
+            }
+        }
+
+        if (owner == "javax/microedition/lcdui/game/TiledLayer") {
+            val obj = receiver as VmObject
+            val tl = obj.nativeObj as? TiledLayerState
+            return when (name) {
+                "<init>" -> {
+                    val cols = VmArray.toInt(args[0]).coerceAtLeast(1)
+                    val rows = VmArray.toInt(args[1]).coerceAtLeast(1)
+                    val img = ((args[2] as? VmObject)?.nativeObj as? MidpImage)
+                        ?: MidpImage(Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888), false)
+                    val tw = VmArray.toInt(args[3]).coerceAtLeast(1)
+                    val th = VmArray.toInt(args[4]).coerceAtLeast(1)
+                    obj.nativeObj = TiledLayerState(cols, rows, img, tw, th)
+                    true to Unit
+                }
+                "setCell" -> {
+                    val c = VmArray.toInt(args[0]); val r = VmArray.toInt(args[1]); val idx = VmArray.toInt(args[2])
+                    if (tl != null && c in 0 until tl.columns && r in 0 until tl.rows) tl.cells[r * tl.columns + c] = idx
+                    true to Unit
+                }
+                "getCell" -> {
+                    val c = VmArray.toInt(args[0]); val r = VmArray.toInt(args[1])
+                    true to (if (tl != null && c in 0 until tl.columns && r in 0 until tl.rows) tl.cells[r * tl.columns + c] else 0)
+                }
+                "fillCells" -> {
+                    if (tl != null) {
+                        val c = VmArray.toInt(args[0]); val r = VmArray.toInt(args[1])
+                        val numC = VmArray.toInt(args[2]); val numR = VmArray.toInt(args[3]); val idx = VmArray.toInt(args[4])
+                        for (rr in r until (r + numR).coerceAtMost(tl.rows)) {
+                            for (cc in c until (c + numC).coerceAtMost(tl.columns)) {
+                                if (rr >= 0 && cc >= 0) tl.cells[rr * tl.columns + cc] = idx
+                            }
+                        }
+                    }
+                    true to Unit
+                }
+                "createAnimatedTile" -> {
+                    if (tl != null) {
+                        tl.animatedTiles.add(VmArray.toInt(args[0]))
+                        true to (-tl.animatedTiles.size)
+                    } else true to -1
+                }
+                "setAnimatedTile" -> {
+                    val animIdx = -VmArray.toInt(args[0]) - 1
+                    if (tl != null && animIdx in tl.animatedTiles.indices) tl.animatedTiles[animIdx] = VmArray.toInt(args[1])
+                    true to Unit
+                }
+                "getAnimatedTile" -> {
+                    val animIdx = -VmArray.toInt(args[0]) - 1
+                    true to (tl?.animatedTiles?.getOrNull(animIdx) ?: 0)
+                }
+                "getColumns" -> true to (tl?.columns ?: 0)
+                "getRows" -> true to (tl?.rows ?: 0)
+                "getCellWidth" -> true to (tl?.tileWidth ?: 0)
+                "getCellHeight" -> true to (tl?.tileHeight ?: 0)
+                "paint" -> {
+                    val g = (args[0] as? VmObject)?.nativeObj as? MidpGraphics
+                    if (g != null) tl?.paint(g)
+                    true to Unit
+                }
+                "setPosition" -> { tl?.x = VmArray.toInt(args[0]); tl?.y = VmArray.toInt(args[1]); true to Unit }
+                "move" -> { tl?.let { it.x += VmArray.toInt(args[0]); it.y += VmArray.toInt(args[1]) }; true to Unit }
+                "getX" -> true to (tl?.x ?: 0)
+                "getY" -> true to (tl?.y ?: 0)
+                "getWidth" -> true to (tl?.width ?: 0)
+                "getHeight" -> true to (tl?.height ?: 0)
+                "setVisible" -> { tl?.visible = VmArray.toInt(args[0]) != 0; true to Unit }
+                "isVisible" -> true to (if (tl?.visible == true) 1 else 0)
+                else -> false to null
+            }
+        }
+
+        if (owner == "javax/microedition/lcdui/game/LayerManager") {
+            val obj = receiver as VmObject
+            val lm = (obj.nativeObj as? LayerManagerState) ?: LayerManagerState().also { obj.nativeObj = it }
+            return when (name) {
+                "<init>" -> { obj.nativeObj = LayerManagerState(); true to Unit }
+                "append" -> { (args[0] as? VmObject)?.let { lm.layers.remove(it); lm.layers.add(it) }; true to Unit }
+                "insert" -> {
+                    val layer = args[0] as? VmObject
+                    val idx = VmArray.toInt(args[1])
+                    if (layer != null) {
+                        lm.layers.remove(layer)
+                        lm.layers.add(idx.coerceIn(0, lm.layers.size), layer)
+                    }
+                    true to Unit
+                }
+                "remove" -> { (args[0] as? VmObject)?.let { lm.layers.remove(it) }; true to Unit }
+                "getLayerAt" -> true to lm.layers.getOrNull(VmArray.toInt(args[0]))
+                "getSize" -> true to lm.layers.size
+                "setViewWindow" -> {
+                    lm.viewX = VmArray.toInt(args[0]); lm.viewY = VmArray.toInt(args[1])
+                    lm.viewW = VmArray.toInt(args[2]); lm.viewH = VmArray.toInt(args[3])
+                    true to Unit
+                }
+                "paint" -> {
+                    val g = (args[0] as? VmObject)?.nativeObj as? MidpGraphics
+                    if (g != null) {
+                        val px = VmArray.toInt(args[1]); val py = VmArray.toInt(args[2])
+                        val oldClipX = g.clipX; val oldClipY = g.clipY; val oldClipW = g.clipW; val oldClipH = g.clipH
+                        if (lm.viewW < Int.MAX_VALUE && lm.viewH < Int.MAX_VALUE) {
+                            g.clipRect(px, py, lm.viewW, lm.viewH)
+                        }
+                        g.translate(px - lm.viewX, py - lm.viewY)
+                        for (layerObj in lm.layers.asReversed()) {
+                            when (val st = layerObj.nativeObj) {
+                                is SpriteState -> st.paint(g)
+                                is TiledLayerState -> st.paint(g)
+                            }
+                        }
+                        g.translate(-(px - lm.viewX), -(py - lm.viewY))
+                        g.setClip(oldClipX, oldClipY, oldClipW, oldClipH)
                     }
                     true to Unit
                 }
@@ -869,7 +1764,14 @@ class MidpRuntime(
                     true to Unit
                 }
                 "setARGBColor" -> { g.setARGBColor(VmArray.toInt(args[0])); true to Unit }
+                "getAlphaComponent" -> true to ((g.getAlphaColor() ushr 24) and 0xFF)
+                "getNativePixelFormat" -> true to 4444
                 "getColor" -> true to g.getColor()
+                "getDisplayColor" -> true to (VmArray.toInt(args[0]) and 0x00FFFFFF)
+                "setGrayScale" -> { g.setGrayScale(VmArray.toInt(args[0])); true to Unit }
+                "getGrayScale" -> true to g.getGrayScale()
+                "setStrokeStyle" -> { g.strokeStyle = VmArray.toInt(args[0]); true to Unit }
+                "getStrokeStyle" -> true to g.strokeStyle
                 "setFont" -> {
                     val f = (args[0] as? VmObject)?.nativeObj as? MidpFont
                     if (f != null) g.currentFont = f
@@ -893,15 +1795,40 @@ class MidpRuntime(
                 "drawArc" -> { g.drawArc(VmArray.toInt(args[0]), VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5])); true to Unit }
                 "fillArc" -> { g.fillArc(VmArray.toInt(args[0]), VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5])); true to Unit }
                 "fillTriangle" -> {
+                    if (args.size >= 7) g.setARGBColor(VmArray.toInt(args[6]))
                     g.fillTriangle(VmArray.toInt(args[0]), VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5]))
                     true to Unit
                 }
+                "drawTriangle" -> {
+                    if (args.size >= 7) g.setARGBColor(VmArray.toInt(args[6]))
+                    val x1 = VmArray.toInt(args[0]); val y1 = VmArray.toInt(args[1])
+                    val x2 = VmArray.toInt(args[2]); val y2 = VmArray.toInt(args[3])
+                    val x3 = VmArray.toInt(args[4]); val y3 = VmArray.toInt(args[5])
+                    g.drawLine(x1, y1, x2, y2); g.drawLine(x2, y2, x3, y3); g.drawLine(x3, y3, x1, y1)
+                    true to Unit
+                }
+                "fillPolygon" -> {
+                    val xp = (args[0] as? VmArray)?.intData
+                    val yp = (args[2] as? VmArray)?.intData
+                    if (xp != null && yp != null) {
+                        g.fillPolygon(xp, VmArray.toInt(args[1]), yp, VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5]))
+                    }
+                    true to Unit
+                }
+                "drawPolygon" -> {
+                    val xp = (args[0] as? VmArray)?.intData
+                    val yp = (args[2] as? VmArray)?.intData
+                    if (xp != null && yp != null) {
+                        g.drawPolygon(xp, VmArray.toInt(args[1]), yp, VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5]))
+                    }
+                    true to Unit
+                }
                 "drawString" -> {
-                    g.drawString((args[0] as? String) ?: "", VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]))
+                    g.drawString(asJavaString(args[0]) ?: "", VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]))
                     true to Unit
                 }
                 "drawSubstring" -> {
-                    val s = (args[0] as? String) ?: ""
+                    val s = asJavaString(args[0]) ?: ""
                     val off = VmArray.toInt(args[1]).coerceIn(0, s.length)
                     val len = VmArray.toInt(args[2]).coerceIn(0, s.length - off)
                     g.drawString(s.substring(off, off + len), VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5]))
@@ -911,9 +1838,25 @@ class MidpRuntime(
                     g.drawString(VmArray.toInt(args[0]).toChar().toString(), VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]))
                     true to Unit
                 }
+                "drawChars" -> {
+                    val arr = (args[0] as? VmArray)?.intData
+                    if (arr != null) {
+                        val off = VmArray.toInt(args[1]).coerceIn(0, arr.size)
+                        val len = VmArray.toInt(args[2]).coerceIn(0, arr.size - off)
+                        val str = String(CharArray(len) { arr[off + it].toChar() })
+                        g.drawString(str, VmArray.toInt(args[3]), VmArray.toInt(args[4]), VmArray.toInt(args[5]))
+                    }
+                    true to Unit
+                }
                 "drawImage" -> {
                     val img = (args[0] as? VmObject)?.nativeObj as? MidpImage
-                    if (img != null) g.drawImage(img, VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]))
+                    if (img != null) {
+                        if (args.size >= 5) {
+                            g.drawNokiaImage(img, VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]), VmArray.toInt(args[4]))
+                        } else {
+                            g.drawImage(img, VmArray.toInt(args[1]), VmArray.toInt(args[2]), VmArray.toInt(args[3]))
+                        }
+                    }
                     true to Unit
                 }
                 "drawRegion" -> {
@@ -943,6 +1886,34 @@ class MidpRuntime(
                     }
                     true to Unit
                 }
+                "drawPixels" -> {
+                    val arr = args[0] as? VmArray
+                    if (arr?.intData != null && arr.elementType == "S") {
+                        val shorts = ShortArray(arr.intData.size) { arr.intData[it].toShort() }
+                        g.drawPixelsShort(
+                            pixels = shorts,
+                            transparency = VmArray.toInt(args[1]) != 0,
+                            offset = VmArray.toInt(args[2]),
+                            scanlength = VmArray.toInt(args[3]),
+                            x = VmArray.toInt(args[4]),
+                            y = VmArray.toInt(args[5]),
+                            width = VmArray.toInt(args[6]),
+                            height = VmArray.toInt(args[7]),
+                            manipulation = VmArray.toInt(args[8]),
+                            format = VmArray.toInt(args[9])
+                        )
+                    } else if (arr?.intData != null) {
+                        g.drawRGB(
+                            arr.intData,
+                            VmArray.toInt(args[2]), VmArray.toInt(args[3]),
+                            VmArray.toInt(args[4]), VmArray.toInt(args[5]),
+                            VmArray.toInt(args[6]), VmArray.toInt(args[7]),
+                            VmArray.toInt(args[1]) != 0
+                        )
+                    }
+                    true to Unit
+                }
+                "getPixels" -> true to Unit
                 "copyArea" -> {
                     g.copyArea(
                         VmArray.toInt(args[0]), VmArray.toInt(args[1]),
@@ -963,11 +1934,45 @@ class MidpRuntime(
                     true to VmObject("com/nokia/mid/ui/DirectGraphics", nativeObj = gObj?.nativeObj)
                 }
                 "createImage" -> {
-                    val w = VmArray.toInt(args[0]).coerceAtLeast(1)
-                    val h = VmArray.toInt(args[1]).coerceAtLeast(1)
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val bmp = if (args[0] is VmArray) {
+                        val b = (args[0] as VmArray).byteData ?: ByteArray(0)
+                        val off = VmArray.toInt(args[1]).coerceIn(0, b.size)
+                        val len = VmArray.toInt(args[2]).coerceIn(0, b.size - off)
+                        BitmapFactory.decodeByteArray(b, off, len) ?: Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                    } else {
+                        val w = VmArray.toInt(args[0]).coerceAtLeast(1)
+                        val h = VmArray.toInt(args[1]).coerceAtLeast(1)
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    }
                     true to VmObject("javax/microedition/lcdui/Image", nativeObj = MidpImage(bmp, true))
                 }
+                else -> false to null
+            }
+        }
+
+        if (owner == "com/nokia/mid/ui/DeviceControl") {
+            return when (name) {
+                "startVibra" -> {
+                    onVibrate(VmArray.toInt(args.getOrNull(1)).coerceAtLeast(50))
+                    true to Unit
+                }
+                "setLights", "stopVibra" -> true to Unit
+                else -> false to null
+            }
+        }
+
+        if (owner == "com/nokia/mid/sound/Sound") {
+            val obj = receiver as? VmObject
+            return when (name) {
+                "<init>" -> true to Unit
+                "init", "stop", "resume", "release", "setGain", "setSoundListener" -> true to Unit
+                "play" -> {
+                    audioPlayer.playTone(69, 90, 75)
+                    true to Unit
+                }
+                "getGain" -> true to (obj?.fields?.get("gain") as? Int ?: 200)
+                "getState" -> true to 1 // SOUND_STOPPED
+                "getConcurrentSoundCount" -> true to 4
                 else -> false to null
             }
         }
@@ -977,17 +1982,21 @@ class MidpRuntime(
             val rs = (receiver as? VmObject)?.nativeObj as? RecordStoreInstance
             return when (name) {
                 "openRecordStore" -> {
-                    val storeName = (args[0] as? String) ?: "default"
+                    val storeName = asJavaString(args[0]) ?: "default"
                     val create = VmArray.toInt(args[1]) != 0
                     val opened = rmsManager.open(storeName, create)
-                    true to (opened?.let { VmObject("javax/microedition/rms/RecordStore", nativeObj = it) })
+                        ?: throw VmThrownException(VmObject("javax/microedition/rms/RecordStoreNotFoundException", hashMapOf("detailMessage" to storeName)))
+                    true to VmObject("javax/microedition/rms/RecordStore", nativeObj = opened)
                 }
-                "deleteRecordStore" -> { rmsManager.delete((args[0] as? String) ?: ""); true to Unit }
+                "deleteRecordStore" -> { rmsManager.delete(asJavaString(args[0]) ?: ""); true to Unit }
                 "listRecordStores" -> {
                     val names = rmsManager.listStores()
-                    val arr = VmArray.references("java/lang/String", names.size)
-                    names.forEachIndexed { idx, s -> arr.setAt(idx, s) }
-                    true to arr
+                    if (names.isEmpty()) true to null
+                    else {
+                        val arr = VmArray.references("java/lang/String", names.size)
+                        names.forEachIndexed { idx, s -> arr.setAt(idx, s) }
+                        true to arr
+                    }
                 }
                 "closeRecordStore" -> true to Unit
                 "addRecord" -> {
@@ -1004,9 +2013,37 @@ class MidpRuntime(
                     val bytes = rs?.getRecord(VmArray.toInt(args[0])) ?: ByteArray(0)
                     true to VmArray("B", bytes.size, byteData = bytes)
                 }
+                "getRecordSize" -> {
+                    val bytes = rs?.getRecord(VmArray.toInt(args[0]))
+                    true to (bytes?.size ?: 0)
+                }
                 "deleteRecord" -> { rs?.deleteRecord(VmArray.toInt(args[0])); true to Unit }
                 "getNumRecords" -> true to (rs?.getNumRecords() ?: 0)
                 "getSize" -> true to (rs?.getSize() ?: 0)
+                "getSizeAvailable" -> true to 1_048_576
+                "enumerateRecords" -> {
+                    val recs = rs?.snapshot() ?: emptyMap<Int, ByteArray>()
+                    val sorted = recs.entries.sortedBy { it.key }
+                    val iter = sorted.iterator()
+                    true to VmObject("javax/microedition/rms/RecordEnumeration", nativeObj = Pair(iter, recs.size))
+                }
+                else -> false to null
+            }
+        }
+
+        if (owner == "javax/microedition/rms/RecordEnumeration") {
+            @Suppress("UNCHECKED_CAST")
+            val pair = (receiver as? VmObject)?.nativeObj as? Pair<Iterator<Map.Entry<Int, ByteArray>>, Int>
+            val iter = pair?.first
+            return when (name) {
+                "hasNextElement" -> true to (if (iter?.hasNext() == true) 1 else 0)
+                "nextRecordId" -> true to (if (iter?.hasNext() == true) iter.next().key else 0)
+                "nextRecord" -> {
+                    val b = if (iter?.hasNext() == true) iter.next().value else ByteArray(0)
+                    true to VmArray("B", b.size, byteData = b)
+                }
+                "numRecords" -> true to (pair?.second ?: 0)
+                "destroy" -> true to Unit
                 else -> false to null
             }
         }
@@ -1023,13 +2060,22 @@ class MidpRuntime(
                     true to Unit
                 }
                 "createPlayer" -> true to VmObject("javax/microedition/media/Player")
+                "getSupportedContentTypes" -> {
+                    val arr = VmArray.references("java/lang/String", 2)
+                    arr.setAt(0, "audio/midi")
+                    arr.setAt(1, "audio/x-tone-seq")
+                    true to arr
+                }
                 else -> false to null
             }
         }
 
         if (owner == "javax/microedition/media/Player") {
             return when (name) {
-                "realize", "prefetch", "start", "stop", "deallocate", "close", "setLoopCount" -> true to Unit
+                "realize", "prefetch", "start", "stop", "deallocate", "close", "setLoopCount", "addPlayerListener", "removePlayerListener" -> true to Unit
+                "setMediaTime" -> true to 0L
+                "getMediaTime" -> true to 0L
+                "getState" -> true to 300
                 "getControl" -> true to VmObject("javax/microedition/media/control/VolumeControl")
                 else -> false to null
             }
@@ -1038,6 +2084,7 @@ class MidpRuntime(
         if (owner == "javax/microedition/media/control/VolumeControl") {
             return when (name) {
                 "setLevel" -> true to VmArray.toInt(args[0])
+                "getLevel" -> true to 80
                 "setMute" -> true to Unit
                 else -> false to null
             }

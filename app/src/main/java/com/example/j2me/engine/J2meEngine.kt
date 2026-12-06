@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,7 @@ class J2meEngine(private val context: Context) {
     val frameBitmap: StateFlow<Bitmap?> = _frameBitmap.asStateFlow()
 
     private var currentJarBytes: ByteArray? = null
+    private var currentJadAttributes: Map<String, String> = emptyMap()
     private var currentGameId: String = ""
     private var currentOverrideWidth: Int? = null
     private var currentOverrideHeight: Int? = null
@@ -86,6 +88,7 @@ class J2meEngine(private val context: Context) {
     ) {
         stop()
         currentJarBytes = jarBytes
+        currentJadAttributes = jadAttributes
         currentGameId = gameId
         currentOverrideWidth = overrideWidth
         currentOverrideHeight = overrideHeight
@@ -100,6 +103,18 @@ class J2meEngine(private val context: Context) {
                 val targetW = overrideWidth ?: pkg.manifest.screenWidth
                 val targetH = overrideHeight ?: pkg.manifest.screenHeight
 
+                val blockingApis = pkg.compatibility.unsupportedApis.filter {
+                    it.contains("M3G", ignoreCase = true) ||
+                        it.contains("Mascot", ignoreCase = true) ||
+                        it.contains("Missing MIDlet", ignoreCase = true)
+                }
+                if (blockingApis.isNotEmpty()) {
+                    _sessionState.value = EmulatorSessionState.Error(
+                        "${pkg.compatibility.summaryAr}\n${pkg.compatibility.summaryEn}\n[${blockingApis.joinToString(", ")}]"
+                    )
+                    return@launch
+                }
+
                 val mainClass = pkg.manifest.mainClass
                     ?: error("No MIDlet main class declared in MANIFEST.MF or JAD")
 
@@ -112,7 +127,18 @@ class J2meEngine(private val context: Context) {
                 }
                 audioPlayer = audio
 
-                val vm = VmInterpreter(pkg.classes, scope)
+                lateinit var vm: VmInterpreter
+                vm = VmInterpreter(
+                    classBytesMap = pkg.classes,
+                    vmScope = scope,
+                    onFatalError = { errMsg ->
+                        if (_sessionState.value !is EmulatorSessionState.Error) {
+                            _sessionState.value = EmulatorSessionState.Error(
+                                buildDiagnosticError(errMsg, vm.missingSymbols)
+                            )
+                        }
+                    }
+                )
                 val midp = MidpRuntime(
                     interpreter = vm,
                     screenWidth = targetW,
@@ -148,6 +174,21 @@ class J2meEngine(private val context: Context) {
                 )
 
                 vm.startEventLoop()
+
+                // Watchdog to catch games stuck before first display frame
+                scope.launch {
+                    delay(4000L)
+                    if (!vm.isStopped && !vm.isPaused && !midp.hasDrawnContent && _sessionState.value is EmulatorSessionState.Running) {
+                        val missing = vm.missingSymbols.take(4).joinToString(", ")
+                        val detail = if (missing.isNotBlank()) {
+                            "تعذر رسم شاشة اللعبة لعدم اكتمال تنفيذ: $missing"
+                        } else {
+                            "لم تقم اللعبة برسم أي إطار على الشاشة (تحقق من توافق ملف JAR)"
+                        }
+                        _sessionState.value = EmulatorSessionState.Error(detail)
+                    }
+                }
+
                 vm.instantiateAndStartMidlet(mainClass)
             } catch (_: VmStoppedException) {
                 // Clean exit
@@ -157,6 +198,11 @@ class J2meEngine(private val context: Context) {
                 )
             }
         }
+    }
+
+    private fun buildDiagnosticError(errMsg: String, missingSymbols: Set<String>): String {
+        val extras = missingSymbols.filter { it != errMsg }.take(3)
+        return if (extras.isEmpty()) errMsg else "$errMsg (${extras.joinToString(", ")})"
     }
 
     private fun recordRealFrameAndComputeFps(): Int {
@@ -189,7 +235,7 @@ class J2meEngine(private val context: Context) {
 
     fun restart() {
         val bytes = currentJarBytes ?: return
-        startJar(currentGameId, bytes, overrideWidth = currentOverrideWidth, overrideHeight = currentOverrideHeight)
+        startJar(currentGameId, bytes, currentJadAttributes, overrideWidth = currentOverrideWidth, overrideHeight = currentOverrideHeight)
     }
 
     fun stop() {
@@ -209,12 +255,20 @@ class J2meEngine(private val context: Context) {
         runtime?.handleKeyDown(j2meKeyCode)
     }
 
+    fun sendKeyRepeat(j2meKeyCode: Int) {
+        runtime?.handleKeyRepeat(j2meKeyCode)
+    }
+
     fun sendKeyUp(j2meKeyCode: Int) {
         runtime?.handleKeyUp(j2meKeyCode)
     }
 
     fun sendPointerDown(x: Int, y: Int) {
         runtime?.handlePointerDown(x, y)
+    }
+
+    fun sendPointerDrag(x: Int, y: Int) {
+        runtime?.handlePointerDrag(x, y)
     }
 
     fun sendPointerUp(x: Int, y: Int) {

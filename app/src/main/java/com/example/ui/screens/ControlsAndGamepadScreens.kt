@@ -77,7 +77,12 @@ fun GamepadSettingsScreen(
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color.Transparent,
+                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                actionIconContentColor = MaterialTheme.colorScheme.onBackground
+            )
         )
 
         LazyColumn(
@@ -149,7 +154,7 @@ fun GamepadSettingsScreen(
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Last Event: ${gamepadState.lastActionDescription.ifBlank { "---" }}",
+                        text = "Last Event: ${gamepadState.lastActionDescription.ifBlank { "---" }}  •  LT ${(gamepadState.leftTrigger * 100).toInt()}% / RT ${(gamepadState.rightTrigger * 100).toInt()}%",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFontFamily,
                         color = CyberCyan
@@ -168,12 +173,16 @@ fun GamepadSettingsScreen(
                         KeyEvent.KEYCODE_BUTTON_Y to "Y",
                         KeyEvent.KEYCODE_BUTTON_L1 to "L1",
                         KeyEvent.KEYCODE_BUTTON_R1 to "R1",
+                        KeyEvent.KEYCODE_BUTTON_L2 to "L2",
+                        KeyEvent.KEYCODE_BUTTON_R2 to "R2",
                         KeyEvent.KEYCODE_BUTTON_SELECT to "SEL",
                         KeyEvent.KEYCODE_BUTTON_START to "STA"
                     )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(testButtons) { (code, label) ->
-                            val pressed = gamepadState.pressedAndroidKeyCodes.contains(code)
+                            val pressed = gamepadState.pressedAndroidKeyCodes.contains(code) ||
+                                (code == KeyEvent.KEYCODE_BUTTON_L2 && gamepadState.leftTrigger > 0.45f) ||
+                                (code == KeyEvent.KEYCODE_BUTTON_R2 && gamepadState.rightTrigger > 0.45f)
                             Box(
                                 modifier = Modifier
                                     .size(44.dp)
@@ -355,7 +364,12 @@ fun CustomizeControlsScreen(
                     Text(if (strings.isArabic) "حفظ" else "Save", color = CyberCyan, fontWeight = FontWeight.Bold)
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color.Transparent,
+                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                actionIconContentColor = MaterialTheme.colorScheme.onBackground
+            )
         )
 
         // Profile + Mode + Orientation Selectors

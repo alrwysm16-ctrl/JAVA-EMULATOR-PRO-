@@ -1,5 +1,6 @@
 package com.example.j2me.parser
 
+import com.example.j2me.vm.ClassFile
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -19,6 +20,14 @@ data class J2meManifestInfo(
     val rawAttributes: Map<String, String>
 )
 
+data class JarCompatibilityReport(
+    val isSupported: Boolean,
+    val unsupportedApis: List<String>,
+    val detectedApis: List<String>,
+    val summaryAr: String,
+    val summaryEn: String
+)
+
 data class ParsedJarPackage(
     val manifest: J2meManifestInfo,
     val classes: Map<String, ByteArray>,
@@ -26,7 +35,8 @@ data class ParsedJarPackage(
     val iconBytes: ByteArray?,
     val fileSizeBytes: Long,
     val classCount: Int,
-    val resourceCount: Int
+    val resourceCount: Int,
+    val compatibility: JarCompatibilityReport
 )
 
 object JarPackageParser {
@@ -70,20 +80,23 @@ object JarPackageParser {
         fallbackName: String = "Java Game"
     ): ParsedJarPackage {
         require(jarBytes.size >= 4) { "Invalid JAR file: empty or too small" }
-        // Verify ZIP local file header PK\x03\x04
-        require(
-            jarBytes[0] == 0x50.toByte() &&
-                jarBytes[1] == 0x4B.toByte() &&
-                jarBytes[2] == 0x03.toByte() &&
-                jarBytes[3] == 0x04.toByte()
-        ) { "Invalid JAR file: missing ZIP signature" }
+
+        // Locate ZIP local header PK\x03\x04 (handles occasional prepended SFX bytes)
+        val zipOffset = findZipHeaderOffset(jarBytes)
+        require(zipOffset >= 0) { "Invalid JAR file: missing ZIP signature (PK)" }
+
+        val effectiveStream = if (zipOffset == 0) {
+            ByteArrayInputStream(jarBytes)
+        } else {
+            ByteArrayInputStream(jarBytes, zipOffset, jarBytes.size - zipOffset)
+        }
 
         val classes = linkedMapOf<String, ByteArray>()
         val resources = linkedMapOf<String, ByteArray>()
         var manifestText: String? = null
         var totalUnpacked = 0L
 
-        ZipInputStream(ByteArrayInputStream(jarBytes)).use { zis ->
+        ZipInputStream(effectiveStream).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 val rawName = entry.name
@@ -145,9 +158,7 @@ object JarPackageParser {
         val resolvedProfile = mergedAttrs["MicroEdition-Profile"]?.takeIf { it.isNotBlank() } ?: "MIDP-2.0"
         val resolvedConfig = mergedAttrs["MicroEdition-Configuration"]?.takeIf { it.isNotBlank() } ?: "CLDC-1.1"
         val resolvedIcon = mergedAttrs["MIDlet-Icon"]?.takeIf { it.isNotBlank() } ?: midlet1Icon
-        val resolvedMainClass = midlet1Class
-            ?: mergedAttrs["Main-Class"]?.replace('.', '/')
-            ?: classes.keys.firstOrNull()
+        val resolvedMainClass = resolveMainClass(midlet1Class, mergedAttrs["Main-Class"]?.replace('.', '/'), classes)
 
         val (screenW, screenH) = detectScreenResolution(mergedAttrs)
         val iconData = resolvedIcon?.let { path ->
@@ -169,6 +180,8 @@ object JarPackageParser {
             rawAttributes = mergedAttrs
         )
 
+        val compat = analyzeCompatibility(classes, resolvedMainClass)
+
         return ParsedJarPackage(
             manifest = manifestInfo,
             classes = classes,
@@ -176,7 +189,67 @@ object JarPackageParser {
             iconBytes = iconData,
             fileSizeBytes = jarBytes.size.toLong(),
             classCount = classes.size,
-            resourceCount = resources.keys.count { it.startsWith("/") }
+            resourceCount = resources.keys.count { it.startsWith("/") },
+            compatibility = compat
+        )
+    }
+
+    private fun resolveMainClass(
+        midlet1Class: String?,
+        manifestMain: String?,
+        classes: Map<String, ByteArray>
+    ): String? {
+        if (midlet1Class != null && classes.containsKey(midlet1Class)) return midlet1Class
+        if (manifestMain != null && classes.containsKey(manifestMain)) return manifestMain
+        // Fallback: search any class whose superClass is MIDlet
+        for ((name, bytes) in classes) {
+            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
+            if (cf.superClass == "javax/microedition/midlet/MIDlet") return name
+        }
+        return midlet1Class ?: manifestMain ?: classes.keys.firstOrNull()
+    }
+
+    fun analyzeCompatibility(classes: Map<String, ByteArray>, mainClass: String?): JarCompatibilityReport {
+        val detected = linkedSetOf<String>()
+        val unsupported = linkedSetOf<String>()
+
+        if (mainClass == null || !classes.containsKey(mainClass)) {
+            unsupported.add("Missing MIDlet main class (${mainClass ?: "unspecified"})")
+        }
+
+        for ((_, bytes) in classes) {
+            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
+            for (ref in cf.referencedClasses) {
+                when {
+                    ref.startsWith("javax/microedition/lcdui/game/") -> detected.add("MIDP 2.0 Game API")
+                    ref.startsWith("javax/microedition/lcdui/") -> detected.add("MIDP LCDUI")
+                    ref.startsWith("javax/microedition/rms/") -> detected.add("RMS Storage")
+                    ref.startsWith("javax/microedition/media/") -> detected.add("MMAPI Media")
+                    ref.startsWith("com/nokia/mid/") -> detected.add("Nokia UI/Sound")
+                    ref.startsWith("javax/microedition/m3g/") -> unsupported.add("JSR-184 Mobile 3D Graphics (javax.microedition.m3g)")
+                    ref.startsWith("com/mascotcapsule/") -> unsupported.add("Mascot Capsule 3D Engine (com.mascotcapsule)")
+                    ref.startsWith("javax/bluetooth/") -> unsupported.add("JSR-82 Bluetooth API (javax.bluetooth)")
+                }
+            }
+        }
+
+        val ok = unsupported.isEmpty()
+        val summaryAr = if (ok) {
+            "متوافق مع محرك Java ME ثنائي الأبعاد (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
+        } else {
+            "تتطلب هذه اللعبة واجهات غير مدعومة في المحرك الحالي: ${unsupported.joinToString("، ")}"
+        }
+        val summaryEn = if (ok) {
+            "Compatible with J2ME 2D runtime (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
+        } else {
+            "This JAR requires APIs not yet supported by the runtime: ${unsupported.joinToString(", ")}"
+        }
+        return JarCompatibilityReport(
+            isSupported = ok,
+            unsupportedApis = unsupported.toList(),
+            detectedApis = detected.toList(),
+            summaryAr = summaryAr,
+            summaryEn = summaryEn
         )
     }
 
@@ -187,6 +260,20 @@ object JarPackageParser {
     ): ParsedJarPackage {
         val bytes = input.readBytes()
         return parseJarBytes(bytes, jadAttributes, fallbackName)
+    }
+
+    private fun findZipHeaderOffset(bytes: ByteArray): Int {
+        val limit = minOf(bytes.size - 4, 4096)
+        for (i in 0..limit) {
+            if (bytes[i] == 0x50.toByte() &&
+                bytes[i + 1] == 0x4B.toByte() &&
+                bytes[i + 2] == 0x03.toByte() &&
+                bytes[i + 3] == 0x04.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
     }
 
     private fun readEntryBounded(zis: ZipInputStream): ByteArray {

@@ -73,6 +73,7 @@ data class OnlineCatalogItem(
 
 enum class ControllerMode(val ar: String, val en: String) {
     NOKIA_CLASSIC("نوكيا الكلاسيكي", "Nokia Classic"),
+    NOKIA_GAMING("نوكيا للألعاب", "Nokia Gaming"),
     SONY_ERICSSON("سوني إريكسون", "Sony Ericsson"),
     GAMEPAD("يد التحكم", "Gamepad"),
     TOUCH_CONTROLLER("تحكم باللمس", "Touch Controller"),
@@ -109,6 +110,7 @@ enum class VirtualButtonId(val defaultLabel: String, val j2meKeyCode: Int) {
     POUND("#", 35),
     MENU("MENU", -6),
     BACK("BACK", -7),
+    CALL("CALL", -10),
     PAUSE("PAUSE", -99)
 }
 

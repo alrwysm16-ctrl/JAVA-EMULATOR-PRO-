@@ -39,10 +39,23 @@ class VmArray(
         }
     }
 
+    fun cloneArray(): VmArray = VmArray(
+        elementType = elementType,
+        size = size,
+        intData = intData?.copyOf(),
+        longData = longData?.copyOf(),
+        floatData = floatData?.copyOf(),
+        doubleData = doubleData?.copyOf(),
+        byteData = byteData?.copyOf(),
+        refData = refData?.copyOf()
+    )
+
     companion object {
         fun primitive(atype: Int, size: Int): VmArray = when (atype) {
             4, 8 -> VmArray("B", size, byteData = ByteArray(size)) // boolean / byte
-            5, 9, 10 -> VmArray("I", size, intData = IntArray(size)) // char, short, int
+            5 -> VmArray("C", size, intData = IntArray(size)) // char
+            9 -> VmArray("S", size, intData = IntArray(size)) // short
+            10 -> VmArray("I", size, intData = IntArray(size)) // int
             6 -> VmArray("F", size, floatData = FloatArray(size))
             7 -> VmArray("D", size, doubleData = DoubleArray(size))
             11 -> VmArray("J", size, longData = LongArray(size))

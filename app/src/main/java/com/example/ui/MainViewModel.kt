@@ -102,6 +102,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingJadAttrs = MutableStateFlow<Map<String, String>>(emptyMap())
     val pendingJadAttrs: StateFlow<Map<String, String>> = _pendingJadAttrs.asStateFlow()
 
+    @Volatile
+    var isGamepadCaptureActive: Boolean = false
+
     val filteredGames: StateFlow<List<GameEntity>> = combine(
         allGames,
         searchQuery,
@@ -203,9 +206,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val s = settings.value
             val w = customWidth ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
             val h = customHeight ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
+            val jadAttrs = game.localJadPath?.let { path ->
+                runCatching {
+                    val f = File(path)
+                    if (f.exists()) JarPackageParser.parseJadText(f.readText()) else emptyMap()
+                }.getOrDefault(emptyMap())
+            } ?: emptyMap()
             engine.startJar(
                 gameId = game.id,
                 jarBytes = bytes,
+                jadAttributes = jadAttrs,
                 overrideWidth = w,
                 overrideHeight = h
             )
@@ -535,27 +545,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         VirtualButtonLayout(VirtualButtonId.START, 0.90f, 0.88f)
                     )
                 }
-                ControllerMode.NOKIA_CLASSIC, ControllerMode.SONY_ERICSSON -> listOf(
-                    VirtualButtonLayout(VirtualButtonId.MENU, 0.14f, 0.14f),
-                    VirtualButtonLayout(VirtualButtonId.BACK, 0.86f, 0.14f),
-                    VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.26f, 0.24f),
-                    VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.14f, 0.36f),
-                    VirtualButtonLayout(VirtualButtonId.OK, 0.26f, 0.36f),
-                    VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.38f, 0.36f),
-                    VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.26f, 0.48f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_1, 0.62f, 0.22f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_2, 0.76f, 0.22f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_3, 0.90f, 0.22f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_4, 0.62f, 0.40f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_5, 0.76f, 0.40f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_6, 0.90f, 0.40f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_7, 0.62f, 0.58f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_8, 0.76f, 0.58f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_9, 0.90f, 0.58f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.STAR, 0.62f, 0.76f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.NUM_0, 0.76f, 0.76f, scale = 0.85f),
-                    VirtualButtonLayout(VirtualButtonId.POUND, 0.90f, 0.76f, scale = 0.85f)
-                )
+                ControllerMode.NOKIA_CLASSIC, ControllerMode.SONY_ERICSSON -> if (!isLandscape) {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.24f, 0.16f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.11f, 0.32f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.24f, 0.32f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.37f, 0.32f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.24f, 0.48f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.14f, 0.68f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.MENU, 0.34f, 0.68f, colorHex = 0xFFC084FC),
+                        VirtualButtonLayout(VirtualButtonId.CALL, 0.14f, 0.86f, colorHex = 0xFF22C55E),
+                        VirtualButtonLayout(VirtualButtonId.BACK, 0.34f, 0.86f, colorHex = 0xFFF87171),
+                        VirtualButtonLayout(VirtualButtonId.NUM_1, 0.58f, 0.18f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_2, 0.74f, 0.18f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_3, 0.90f, 0.18f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_4, 0.58f, 0.40f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_5, 0.74f, 0.40f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_6, 0.90f, 0.40f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_7, 0.58f, 0.62f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_8, 0.74f, 0.62f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_9, 0.90f, 0.62f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.STAR, 0.58f, 0.84f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_0, 0.74f, 0.84f, scale = 0.82f),
+                        VirtualButtonLayout(VirtualButtonId.POUND, 0.90f, 0.84f, scale = 0.82f)
+                    )
+                } else {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.14f, 0.24f, scale = 0.85f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.06f, 0.44f, scale = 0.85f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.14f, 0.44f, scale = 0.85f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.22f, 0.44f, scale = 0.85f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.14f, 0.64f, scale = 0.85f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.08f, 0.86f, scale = 0.85f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.CALL, 0.20f, 0.86f, scale = 0.85f, colorHex = 0xFF22C55E),
+                        VirtualButtonLayout(VirtualButtonId.NUM_1, 0.78f, 0.18f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_2, 0.87f, 0.18f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_3, 0.96f, 0.18f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_4, 0.78f, 0.36f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_5, 0.87f, 0.36f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_6, 0.96f, 0.36f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_7, 0.78f, 0.54f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_8, 0.87f, 0.54f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_9, 0.96f, 0.54f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.STAR, 0.78f, 0.72f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_0, 0.87f, 0.72f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.POUND, 0.96f, 0.72f, scale = 0.72f),
+                        VirtualButtonLayout(VirtualButtonId.MENU, 0.79f, 0.89f, scale = 0.85f, colorHex = 0xFFC084FC),
+                        VirtualButtonLayout(VirtualButtonId.BACK, 0.92f, 0.89f, scale = 0.85f, colorHex = 0xFFF87171)
+                    )
+                }
+                ControllerMode.NOKIA_GAMING -> if (!isLandscape) {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.L, 0.13f, 0.08f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.R, 0.87f, 0.08f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.24f, 0.24f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.11f, 0.40f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.24f, 0.40f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.37f, 0.40f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.24f, 0.56f),
+                        VirtualButtonLayout(VirtualButtonId.Y, 0.76f, 0.24f),
+                        VirtualButtonLayout(VirtualButtonId.B, 0.63f, 0.40f),
+                        VirtualButtonLayout(VirtualButtonId.X, 0.89f, 0.40f),
+                        VirtualButtonLayout(VirtualButtonId.A, 0.76f, 0.56f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.14f, 0.78f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.MENU, 0.34f, 0.78f, colorHex = 0xFFC084FC),
+                        VirtualButtonLayout(VirtualButtonId.CALL, 0.66f, 0.78f, colorHex = 0xFF22C55E),
+                        VirtualButtonLayout(VirtualButtonId.BACK, 0.86f, 0.78f, colorHex = 0xFFF87171),
+                        VirtualButtonLayout(VirtualButtonId.PAUSE, 0.50f, 0.90f, scale = 0.90f)
+                    )
+                } else {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.L, 0.08f, 0.14f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.R, 0.92f, 0.14f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.14f, 0.36f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.07f, 0.52f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.14f, 0.52f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.21f, 0.52f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.14f, 0.68f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.08f, 0.88f, colorHex = 0xFF60A5FA),
+                        VirtualButtonLayout(VirtualButtonId.MENU, 0.20f, 0.88f, colorHex = 0xFFC084FC),
+                        VirtualButtonLayout(VirtualButtonId.Y, 0.86f, 0.36f),
+                        VirtualButtonLayout(VirtualButtonId.B, 0.79f, 0.52f),
+                        VirtualButtonLayout(VirtualButtonId.X, 0.93f, 0.52f),
+                        VirtualButtonLayout(VirtualButtonId.A, 0.86f, 0.68f),
+                        VirtualButtonLayout(VirtualButtonId.CALL, 0.80f, 0.88f, colorHex = 0xFF22C55E),
+                        VirtualButtonLayout(VirtualButtonId.BACK, 0.92f, 0.88f, colorHex = 0xFFF87171)
+                    )
+                }
                 ControllerMode.TOUCH_CONTROLLER -> listOf(
                     VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.18f, 0.42f, scale = 0.95f),
                     VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.08f, 0.56f, scale = 0.95f),

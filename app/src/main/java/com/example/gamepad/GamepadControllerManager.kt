@@ -29,6 +29,8 @@ data class GamepadLiveState(
     val axisRy: Float = 0f,
     val hatX: Float = 0f,
     val hatY: Float = 0f,
+    val leftTrigger: Float = 0f,
+    val rightTrigger: Float = 0f,
     val lastActionDescription: String = ""
 )
 
@@ -45,19 +47,22 @@ class GamepadControllerManager(context: Context) {
         KeyEvent.KEYCODE_DPAD_LEFT to -3,
         KeyEvent.KEYCODE_DPAD_RIGHT to -4,
         KeyEvent.KEYCODE_DPAD_CENTER to -5,
-        KeyEvent.KEYCODE_BUTTON_A to -5,     // OK / FIRE
-        KeyEvent.KEYCODE_BUTTON_B to 55,     // 7 / GAME_A
-        KeyEvent.KEYCODE_BUTTON_X to 57,     // 9 / GAME_B
-        KeyEvent.KEYCODE_BUTTON_Y to 49,     // 1 / GAME_C
-        KeyEvent.KEYCODE_BUTTON_L1 to 42,    // *
-        KeyEvent.KEYCODE_BUTTON_R1 to 35,    // #
-        KeyEvent.KEYCODE_BUTTON_SELECT to -6,
-        KeyEvent.KEYCODE_BUTTON_START to -7,
-        KeyEvent.KEYCODE_BUTTON_THUMBL to 48 // 0
+        KeyEvent.KEYCODE_BUTTON_A to -5,      // OK / FIRE
+        KeyEvent.KEYCODE_BUTTON_B to 55,      // 7 / GAME_A
+        KeyEvent.KEYCODE_BUTTON_X to 57,      // 9 / GAME_B
+        KeyEvent.KEYCODE_BUTTON_Y to 49,      // 1 / GAME_C
+        KeyEvent.KEYCODE_BUTTON_L1 to 42,     // *
+        KeyEvent.KEYCODE_BUTTON_R1 to 35,     // #
+        KeyEvent.KEYCODE_BUTTON_L2 to 51,     // 3 / Alt L
+        KeyEvent.KEYCODE_BUTTON_R2 to 53,     // 5 / Alt R
+        KeyEvent.KEYCODE_BUTTON_SELECT to -6, // SELECT / MENU
+        KeyEvent.KEYCODE_BUTTON_START to -7,  // START / BACK
+        KeyEvent.KEYCODE_BUTTON_THUMBL to 48, // 0
+        KeyEvent.KEYCODE_BUTTON_THUMBR to -10 // CALL
     )
 
     private val customMappingsByDevice = hashMapOf<String, MutableMap<Int, Int>>()
-    private var activeAnalogDirections = mutableSetOf<Int>()
+    private var activeAnalogCodes = mutableSetOf<Int>()
 
     private val deviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = refreshConnectedDevices()
@@ -144,8 +149,15 @@ class GamepadControllerManager(context: Context) {
     fun handleKeyEvent(
         event: KeyEvent,
         onJ2meKeyDown: (Int) -> Unit,
-        onJ2meKeyUp: (Int) -> Unit
+        onJ2meKeyUp: (Int) -> Unit,
+        onJ2meKeyRepeat: (Int) -> Unit = {}
     ): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            return false
+        }
         val isFromGamepad = (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (event.source and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD ||
             (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
@@ -163,10 +175,12 @@ class GamepadControllerManager(context: Context) {
                 pressedAndroidKeyCodes = currentPressed,
                 lastActionDescription = "DOWN: ${KeyEvent.keyCodeToString(event.keyCode)}"
             )
-            if (event.repeatCount == 0 && j2meCode != null) {
-                onJ2meKeyDown(j2meCode)
+            if (j2meCode != null) {
+                if (event.repeatCount == 0) onJ2meKeyDown(j2meCode)
+                else onJ2meKeyRepeat(j2meCode)
+                return true
             }
-            return j2meCode != null
+            return false
         } else if (event.action == KeyEvent.ACTION_UP) {
             currentPressed.remove(event.keyCode)
             _liveState.value = _liveState.value.copy(
@@ -175,15 +189,16 @@ class GamepadControllerManager(context: Context) {
             )
             if (j2meCode != null) {
                 onJ2meKeyUp(j2meCode)
+                return true
             }
-            return j2meCode != null
+            return false
         }
         return false
     }
 
     fun handleMotionEvent(
         event: MotionEvent,
-        deadzone: Float = 0.30f,
+        deadzone: Float = 0.28f,
         onJ2meKeyDown: (Int) -> Unit,
         onJ2meKeyUp: (Int) -> Unit
     ): Boolean {
@@ -197,6 +212,8 @@ class GamepadControllerManager(context: Context) {
         val ry = event.getAxisValue(MotionEvent.AXIS_RZ)
         val hx = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        val lt = maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE))
+        val rt = maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS))
 
         _liveState.value = _liveState.value.copy(
             activeDeviceName = event.device?.name ?: _liveState.value.activeDeviceName,
@@ -205,22 +222,28 @@ class GamepadControllerManager(context: Context) {
             axisRx = if (abs(rx) > 0.05f) rx else 0f,
             axisRy = if (abs(ry) > 0.05f) ry else 0f,
             hatX = hx,
-            hatY = hy
+            hatY = hy,
+            leftTrigger = lt,
+            rightTrigger = rt
         )
 
-        val desiredDirs = mutableSetOf<Int>()
-        if (ax < -deadzone || hx < -0.5f) desiredDirs.add(-3) // LEFT
-        if (ax > deadzone || hx > 0.5f) desiredDirs.add(-4)  // RIGHT
-        if (ay < -deadzone || hy < -0.5f) desiredDirs.add(-1) // UP
-        if (ay > deadzone || hy > 0.5f) desiredDirs.add(-2)  // DOWN
+        val devName = event.device?.name
+        val mapping = getMappingForDevice(devName)
+        val desiredCodes = mutableSetOf<Int>()
+        if (ax < -deadzone || hx < -0.5f) desiredCodes.add(mapping[KeyEvent.KEYCODE_DPAD_LEFT] ?: -3)
+        if (ax > deadzone || hx > 0.5f) desiredCodes.add(mapping[KeyEvent.KEYCODE_DPAD_RIGHT] ?: -4)
+        if (ay < -deadzone || hy < -0.5f) desiredCodes.add(mapping[KeyEvent.KEYCODE_DPAD_UP] ?: -1)
+        if (ay > deadzone || hy > 0.5f) desiredCodes.add(mapping[KeyEvent.KEYCODE_DPAD_DOWN] ?: -2)
+        if (lt > 0.45f) desiredCodes.add(mapping[KeyEvent.KEYCODE_BUTTON_L2] ?: 51)
+        if (rt > 0.45f) desiredCodes.add(mapping[KeyEvent.KEYCODE_BUTTON_R2] ?: 53)
 
-        for (dir in desiredDirs) {
-            if (!activeAnalogDirections.contains(dir)) onJ2meKeyDown(dir)
+        for (code in desiredCodes) {
+            if (!activeAnalogCodes.contains(code)) onJ2meKeyDown(code)
         }
-        for (old in activeAnalogDirections) {
-            if (!desiredDirs.contains(old)) onJ2meKeyUp(old)
+        for (old in activeAnalogCodes) {
+            if (!desiredCodes.contains(old)) onJ2meKeyUp(old)
         }
-        activeAnalogDirections = desiredDirs
+        activeAnalogCodes = desiredCodes
         return true
     }
 
@@ -236,8 +259,10 @@ class GamepadControllerManager(context: Context) {
             KeyEvent.KEYCODE_BUTTON_Y to "Y / Triangle",
             KeyEvent.KEYCODE_BUTTON_L1 to "L1 / LB",
             KeyEvent.KEYCODE_BUTTON_R1 to "R1 / RB",
-            KeyEvent.KEYCODE_BUTTON_SELECT to "Select / Back",
-            KeyEvent.KEYCODE_BUTTON_START to "Start / Menu"
+            KeyEvent.KEYCODE_BUTTON_L2 to "L2 / LT",
+            KeyEvent.KEYCODE_BUTTON_R2 to "R2 / RT",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "Select / Menu",
+            KeyEvent.KEYCODE_BUTTON_START to "Start / Back"
         )
 
         val j2meTargetOptions: List<Pair<Int, String>> = listOf(
@@ -246,8 +271,9 @@ class GamepadControllerManager(context: Context) {
             -3 to "LEFT",
             -4 to "RIGHT",
             -5 to "OK / FIRE",
-            -6 to "SELECT / SOFT1",
-            -7 to "START / SOFT2",
+            -6 to "SELECT / MENU",
+            -7 to "BACK / SOFT2",
+            -10 to "CALL",
             53 to "KEY 5 (Action)",
             55 to "KEY 7 (A)",
             57 to "KEY 9 (B)",

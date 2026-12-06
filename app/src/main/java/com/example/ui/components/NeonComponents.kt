@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,24 +81,26 @@ fun NeonBackground(
 @Composable
 fun NeonCard(
     modifier: Modifier = Modifier,
-    accentColor: Color = MaterialTheme.colorScheme.primary,
+    accentColor: Color = MaterialTheme.colorScheme.outline,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(18.dp)
-    val surface = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f)
+    val surface = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.96f)
     val borderBrush = Brush.linearGradient(
-        listOf(accentColor.copy(alpha = 0.85f), MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+        listOf(accentColor.copy(alpha = 0.90f), MaterialTheme.colorScheme.outline.copy(alpha = 0.70f))
     )
-    Column(
-        modifier = modifier
-            .clip(shape)
-            .background(surface)
-            .border(1.2.dp, borderBrush, shape)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(12.dp),
-        content = content
-    )
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(
+            modifier = modifier
+                .clip(shape)
+                .background(surface)
+                .border(1.2.dp, borderBrush, shape)
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(12.dp),
+            content = content
+        )
+    }
 }
 
 @Composable

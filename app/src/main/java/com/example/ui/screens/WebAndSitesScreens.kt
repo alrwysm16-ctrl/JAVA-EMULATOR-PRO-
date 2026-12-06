@@ -1,8 +1,15 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.os.Build
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -16,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,6 +44,7 @@ import com.example.data.OnlineCatalogItem
 import com.example.ui.AppStrings
 import com.example.ui.components.AssistBadge
 import com.example.ui.components.NeonCard
+import com.example.ui.theme.CardBorderPurple
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.RetroGold
@@ -64,7 +73,8 @@ fun DownloadJavaGamesScreen(
             title = strings.downloadJavaGames,
             strings = strings,
             onClose = { inAppWebUrl = null },
-            onOpenExternal = { onOpenExternal(it) }
+            onOpenExternal = onOpenExternal,
+            onNotify = onNotify
         )
         return
     }
@@ -82,14 +92,18 @@ fun DownloadJavaGamesScreen(
                     Icon(Icons.Filled.Add, contentDescription = "Add Site")
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color.Transparent,
+                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                actionIconContentColor = MaterialTheme.colorScheme.onBackground
+            )
         )
 
         LazyColumn(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Direct JAR / JAD Importer Card
             item {
                 NeonCard(accentColor = CyberCyan) {
                     Text(
@@ -213,7 +227,8 @@ fun PlayOnlineScreen(
     onlineCatalog: List<OnlineCatalogItem>,
     onBack: () -> Unit,
     onToggleOnlineFavorite: (OnlineCatalogItem) -> Unit,
-    onOpenExternal: (String) -> Unit
+    onOpenExternal: (String) -> Unit,
+    onNotify: (String) -> Unit = {}
 ) {
     var search by remember { mutableStateOf("") }
     var selectedCat by remember { mutableStateOf<String?>(null) }
@@ -225,7 +240,8 @@ fun PlayOnlineScreen(
             title = strings.playOnline,
             strings = strings,
             onClose = { activeWebUrl = null },
-            onOpenExternal = onOpenExternal
+            onOpenExternal = onOpenExternal,
+            onNotify = onNotify
         )
         return
     }
@@ -246,7 +262,12 @@ fun PlayOnlineScreen(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
             },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color.Transparent,
+                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                actionIconContentColor = MaterialTheme.colorScheme.onBackground
+            )
         )
 
         LazyColumn(
@@ -257,9 +278,9 @@ fun PlayOnlineScreen(
                 NeonCard(accentColor = MaterialTheme.colorScheme.primary) {
                     Text(
                         text = if (strings.isArabic)
-                            "تشغيل الألعاب أونلاين يتم عبر محاكي الويب الخاص بالموقع الأصلي (أو في المتصفح الخارجي إذا منع الموقع التضمين)."
+                            "تشغيل الألعاب أونلاين يتم عبر محاكي الويب الخاص بالموقع الأصلي مع دعم التسريع والأزرار المخصصة للمتصفح."
                         else
-                            "Online games run on their original site's web emulator (or external browser if embedding is restricted).",
+                            "Online games run on their source site's web emulator with hardware-accelerated scrolling and browser toolbar.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -301,7 +322,8 @@ fun PlayOnlineScreen(
                 Text(
                     text = if (strings.isArabic) "منصات اللعب أونلاين" else "Online Gaming Portals",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
                 )
             }
 
@@ -333,7 +355,8 @@ fun PlayOnlineScreen(
                 Text(
                     text = if (strings.isArabic) "قوائم الألعاب المتاحة أونلاين" else "Available Online Categories",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
                 )
             }
 
@@ -380,7 +403,19 @@ fun PlayOnlineScreen(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+private fun safeDestroyWebView(view: WebView?) {
+    if (view == null || view.tag == "WEBVIEW_DESTROYED") return
+    view.tag = "WEBVIEW_DESTROYED"
+    runCatching {
+        view.stopLoading()
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.clearHistory()
+        view.removeAllViews()
+        view.destroy()
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InAppWebBrowserView(
@@ -388,74 +423,285 @@ fun InAppWebBrowserView(
     title: String,
     strings: AppStrings,
     onClose: () -> Unit,
-    onOpenExternal: (String) -> Unit
+    onOpenExternal: (String) -> Unit,
+    onNotify: (String) -> Unit = {}
 ) {
-    BackHandler { onClose() }
+    val clipboard = LocalClipboardManager.current
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var currentUrl by remember(url) { mutableStateOf(url) }
+    var pageTitle by remember(title) { mutableStateOf(title) }
     var loadError by remember { mutableStateOf(false) }
+    var rendererCrashed by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
+    var loadProgress by remember { mutableIntStateOf(10) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
+    var webReloadKey by remember(url) { mutableIntStateOf(0) }
+    val scrollPositions = remember { hashMapOf<String, Int>() }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack() && !loadError) {
+            wv.goBack()
+        } else {
+            onClose()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            safeDestroyWebView(webViewRef)
+            webViewRef = null
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().testTag("in_app_browser")) {
         TopAppBar(
-            title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            title = {
+                Column {
+                    Text(pageTitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(currentUrl, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = CyberCyan)
+                }
+            },
             navigationIcon = {
-                IconButton(onClick = onClose) {
+                IconButton(onClick = onClose, modifier = Modifier.testTag("browser_close_btn")) {
                     Icon(Icons.Filled.Close, contentDescription = "Close")
                 }
             },
             actions = {
-                IconButton(onClick = { onOpenExternal(url) }) {
-                    Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open in Browser")
+                IconButton(
+                    onClick = { onOpenExternal(currentUrl) },
+                    modifier = Modifier.testTag("browser_external_btn")
+                ) {
+                    Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open External")
                 }
-            }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = Color(0xEE120B20),
+                titleContentColor = Color.White,
+                navigationIconContentColor = Color.White,
+                actionIconContentColor = CyberCyan
+            )
         )
-        if (isLoading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+
+        // Smooth browser toolbar: Back, Forward, Reload, Copy Link
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF151025))
+                .border(0.8.dp, CardBorderPurple.copy(alpha = 0.5f))
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = { webViewRef?.goBack() },
+                enabled = canGoBack && !loadError
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = if (canGoBack && !loadError) Color.White else Color.Gray
+                )
+            }
+            IconButton(
+                onClick = { webViewRef?.goForward() },
+                enabled = canGoForward && !loadError
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = "Forward",
+                    tint = if (canGoForward && !loadError) Color.White else Color.Gray
+                )
+            }
+            IconButton(
+                onClick = {
+                    val active = webViewRef
+                    if (loadError || rendererCrashed || active == null) {
+                        loadError = false
+                        rendererCrashed = false
+                        isLoading = true
+                        webReloadKey++
+                    } else {
+                        loadError = false
+                        isLoading = true
+                        active.reload()
+                    }
+                }
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = CyberCyan)
+            }
+            IconButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(currentUrl))
+                    onNotify(if (strings.isArabic) "تم نسخ الرابط" else "Link copied")
+                }
+            ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Link", tint = Color.White)
+            }
         }
+
+        if (isLoading && !loadError) {
+            LinearProgressIndicator(
+                progress = { (loadProgress / 100f).coerceIn(0.05f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+                color = CyberCyan
+            )
+        }
+
         if (loadError) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 NeonCard(modifier = Modifier.padding(24.dp), accentColor = CoralAlert) {
                     Text(
-                        text = if (strings.isArabic)
-                            "تعذر تحميل الموقع داخل التطبيق أو أن الموقع يمنع التشغيل المضمن. يمكنك فتحه مباشرة في المتصفح الخارجي."
-                        else
-                            "Unable to embed this site inside the app. Open it directly in your external browser.",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = when {
+                            rendererCrashed && strings.isArabic ->
+                                "توقف محرك عرض الويب أثناء تشغيل هذه الصفحة بسبب استهلاك الذاكرة أو الرسوميات. يمكنك إعادة تحميل الصفحة أو فتحها في المتصفح الخارجي."
+                            rendererCrashed ->
+                                "The web renderer stopped while loading this heavy page. Tap Retry to restart it cleanly or open the site in your external browser."
+                            strings.isArabic ->
+                                "تعذر تحميل الموقع داخل التطبيق أو أن الموقع يمنع التشغيل المضمن. يمكنك إعادة المحاولة أو فتحه في المتصفح الخارجي."
+                            else ->
+                                "Unable to embed this site inside the app. Retry or open it in your external browser."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = { onOpenExternal(url) }, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (strings.isArabic) "فتح في المتصفح الخارجي" else "Open in External Browser")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                loadError = false
+                                rendererCrashed = false
+                                isLoading = true
+                                webReloadKey++
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (strings.isArabic) "إعادة المحاولة" else "Retry")
+                        }
+                        Button(
+                            onClick = { onOpenExternal(currentUrl) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (strings.isArabic) "المتصفح الخارجي" else "External")
+                        }
                     }
                 }
             }
         } else {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                isLoading = false
+            key(url, webReloadKey) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { view ->
+                        if (webViewRef === view) {
+                            webViewRef = null
+                        }
+                        safeDestroyWebView(view)
+                    },
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            // Let the hardware-accelerated window render WebView directly without an extra offscreen FBO layer
+                            setLayerType(View.LAYER_TYPE_NONE, null)
+                            isNestedScrollingEnabled = false
+                            overScrollMode = View.OVER_SCROLL_ALWAYS
+                            isVerticalScrollBarEnabled = true
+                            isHorizontalScrollBarEnabled = true
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                             }
 
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                if (request?.isForMainFrame == true) {
-                                    isLoading = false
-                                    loadError = true
+                            setOnTouchListener { v, event ->
+                                if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                                }
+                                false
+                            }
+
+                            setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                                scrollPositions[currentUrl] = scrollY
+                            }
+
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                databaseEnabled = true
+                                cacheMode = WebSettings.LOAD_DEFAULT
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                setSupportZoom(true)
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                mediaPlaybackRequiresUserGesture = false
+                            }
+
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    loadProgress = newProgress
+                                    isLoading = newProgress < 100
+                                }
+
+                                override fun onReceivedTitle(view: WebView?, title: String?) {
+                                    if (!title.isNullOrBlank()) pageTitle = title
                                 }
                             }
+
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    val uri = request?.url ?: return false
+                                    val scheme = uri.scheme?.lowercase() ?: return false
+                                    return if (scheme == "http" || scheme == "https" || scheme == "about") {
+                                        false
+                                    } else {
+                                        onOpenExternal(uri.toString())
+                                        true
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                                    isLoading = false
+                                    if (!loadedUrl.isNullOrBlank()) currentUrl = loadedUrl
+                                    canGoBack = view?.canGoBack() == true
+                                    canGoForward = view?.canGoForward() == true
+                                    val savedY = scrollPositions[currentUrl]
+                                    if (savedY != null && savedY > 0) {
+                                        view?.post { view.scrollTo(0, savedY) }
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        isLoading = false
+                                        loadError = true
+                                    }
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
+                                    if (webViewRef === view) {
+                                        webViewRef = null
+                                    }
+                                    safeDestroyWebView(view)
+                                    isLoading = false
+                                    rendererCrashed = true
+                                    loadError = true
+                                    return true
+                                }
+                            }
+                            webViewRef = this
+                            loadUrl(currentUrl)
                         }
-                        loadUrl(url)
                     }
-                }
-            )
+                )
+            }
         }
     }
 }
@@ -496,7 +742,7 @@ private fun SiteEditorDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = { onDismiss() }) {
                 Text(if (strings.isArabic) "إلغاء" else "Cancel")
             }
         }

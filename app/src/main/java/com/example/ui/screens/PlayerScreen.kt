@@ -8,9 +8,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -28,6 +31,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +52,7 @@ import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RetroGold
+import kotlin.math.floor
 
 @Composable
 fun PlayerScreen(
@@ -85,7 +90,7 @@ fun PlayerScreen(
         viewModel.getLayoutFor(activeGame?.id ?: "global", activeMode, isLandscape)
     }
 
-    // Immersive fullscreen handling + restore orientation on exit
+    // Immersive fullscreen handling + restore orientation & stop VM cleanly on exit
     DisposableEffect(isFullscreen) {
         if (activity != null) {
             val controller = WindowCompat.getInsetsController(activity.window, view)
@@ -122,13 +127,13 @@ fun PlayerScreen(
             .testTag("player_screen")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Control Strip (hidden in Fullscreen unless menu opened)
+            // Top Control Strip
             if (!isFullscreen) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xCC110924))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .background(Color(0xEE110924))
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = {
@@ -195,11 +200,11 @@ fun PlayerScreen(
 
             // Main Viewport + Virtual Controls
             if (!isLandscape) {
-                // Portrait: J2ME Screen on top (unobstructed!), Virtual Controller cleanly below!
+                // Portrait: J2ME Screen on top, Virtual Controller cleanly below
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(0.48f)
+                        .weight(0.47f)
                         .padding(8.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -213,6 +218,7 @@ fun PlayerScreen(
                         zoomFactor = zoomFactor,
                         strings = strings,
                         onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
+                        onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                         onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
                         onRetry = { viewModel.engine.restart() }
                     )
@@ -222,14 +228,15 @@ fun PlayerScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(0.52f)
-                            .background(Color(0x660D061B))
+                            .weight(0.53f)
+                            .background(Color(0x880D061B))
                     ) {
                         VirtualControllerOverlay(
                             buttons = buttons,
                             globalOpacity = settings.virtualOpacity,
                             globalScale = settings.virtualScale,
                             onKeyDown = { viewModel.engine.sendKeyDown(it) },
+                            onKeyRepeat = { viewModel.engine.sendKeyRepeat(it) },
                             onKeyUp = { viewModel.engine.sendKeyUp(it) },
                             onPauseRequested = { showQuickMenu = true }
                         )
@@ -266,6 +273,7 @@ fun PlayerScreen(
                             zoomFactor = zoomFactor,
                             strings = strings,
                             onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
+                            onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                             onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
                             onRetry = { viewModel.engine.restart() }
                         )
@@ -276,6 +284,7 @@ fun PlayerScreen(
                             globalOpacity = settings.virtualOpacity,
                             globalScale = settings.virtualScale,
                             onKeyDown = { viewModel.engine.sendKeyDown(it) },
+                            onKeyRepeat = { viewModel.engine.sendKeyRepeat(it) },
                             onKeyUp = { viewModel.engine.sendKeyUp(it) },
                             onPauseRequested = { showQuickMenu = true }
                         )
@@ -310,13 +319,19 @@ fun PlayerScreen(
         }
     }
 
-    // In-Game Pause / Options Drawer Modal
+    // In-Game Pause / Options Modal
     if (showQuickMenu) {
         AlertDialog(
             onDismissRequest = { showQuickMenu = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurface,
             title = { Text(if (strings.isArabic) "قائمة المشغل" else "Player Menu", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(onClick = { viewModel.engine.restart(); showQuickMenu = false }, modifier = Modifier.weight(1f)) {
                             Text(if (strings.isArabic) "إعادة تشغيل" else "Restart", maxLines = 1)
@@ -349,12 +364,29 @@ fun PlayerScreen(
                     }
                     HorizontalDivider()
                     Text(if (strings.isArabic) "وضع التحكم" else "Controller Mode", style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(ControllerMode.GAMEPAD, ControllerMode.NOKIA_CLASSIC, ControllerMode.TOUCH_CONTROLLER).forEach { mode ->
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(
+                            listOf(
+                                ControllerMode.NOKIA_CLASSIC,
+                                ControllerMode.NOKIA_GAMING,
+                                ControllerMode.GAMEPAD,
+                                ControllerMode.TOUCH_CONTROLLER
+                            )
+                        ) { mode ->
                             FilterChip(
                                 selected = activeMode == mode,
                                 onClick = { activeMode = mode },
                                 label = { Text(mode.label(strings.isArabic), maxLines = 1) }
+                            )
+                        }
+                    }
+                    Text(if (strings.isArabic) "حجم ونسبة الشاشة" else "Screen Aspect & Scaling", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(ScalingMode.entries) { sm ->
+                            FilterChip(
+                                selected = localScaling == sm,
+                                onClick = { localScaling = sm },
+                                label = { Text(if (strings.isArabic) sm.ar else sm.en, maxLines = 1) }
                             )
                         }
                     }
@@ -364,13 +396,13 @@ fun PlayerScreen(
                             IconButton(onClick = { zoomFactor = (zoomFactor - 0.1f).coerceAtLeast(0.7f) }) {
                                 Icon(Icons.Filled.ZoomOut, contentDescription = "Zoom Out")
                             }
-                            IconButton(onClick = { zoomFactor = (zoomFactor + 0.1f).coerceAtMost(1.4f) }) {
+                            IconButton(onClick = { zoomFactor = (zoomFactor + 0.1f).coerceAtMost(1.3f) }) {
                                 Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom In")
                             }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = !localSmooth, onClick = { localSmooth = false }, label = { Text("Pixel Perfect") })
+                        FilterChip(selected = !localSmooth, onClick = { localSmooth = !localSmooth }, label = { Text("Crisp") })
                         FilterChip(selected = localScanlines, onClick = { localScanlines = !localScanlines }, label = { Text("Scanlines") })
                         FilterChip(selected = localCrt, onClick = { localCrt = !localCrt }, label = { Text("CRT") })
                     }
@@ -384,13 +416,6 @@ fun PlayerScreen(
                             selected = settings.musicEnabled,
                             onClick = { viewModel.updateSettings { it.copy(musicEnabled = !it.musicEnabled) } },
                             label = { Text(if (strings.isArabic) "الموسيقى" else "Music") }
-                        )
-                        FilterChip(
-                            selected = localScaling == ScalingMode.STRETCH_FULL,
-                            onClick = {
-                                localScaling = if (localScaling == ScalingMode.STRETCH_FULL) ScalingMode.KEEP_ASPECT else ScalingMode.STRETCH_FULL
-                            },
-                            label = { Text(if (strings.isArabic) "نسبة العرض" else "Aspect") }
                         )
                     }
                     OutlinedButton(
@@ -433,10 +458,13 @@ private fun J2meDisplayViewport(
     zoomFactor: Float,
     strings: AppStrings,
     onPointerDown: (Int, Int) -> Unit,
+    onPointerDrag: (Int, Int) -> Unit,
     onPointerUp: (Int, Int) -> Unit,
     onRetry: () -> Unit
 ) {
     val shape = RoundedCornerShape(if (crtFilter) 24.dp else 12.dp)
+    val density = LocalDensity.current
+
     Box(
         modifier = Modifier
             .fillMaxSize(zoomFactor.coerceIn(0.7f, 1.0f))
@@ -455,46 +483,93 @@ private fun J2meDisplayViewport(
             }
             is EmulatorSessionState.Error -> {
                 NeonCard(modifier = Modifier.padding(16.dp), accentColor = CoralAlert) {
-                    Text(if (strings.isArabic) "خطأ في تشغيل اللعبة" else "MIDlet Runtime Error", color = CoralAlert, fontWeight = FontWeight.Bold)
+                    Text(if (strings.isArabic) "تعذر تشغيل اللعبة" else "MIDlet Runtime Error", color = CoralAlert, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
-                    Text(session.message, style = MaterialTheme.typography.bodyMedium)
+                    Text(session.message, style = MaterialTheme.typography.bodyMedium, color = Color.White)
                     Spacer(Modifier.height(10.dp))
                     Button(onClick = onRetry) { Text(if (strings.isArabic) "إعادة المحاولة" else "Retry") }
                 }
             }
             else -> {
                 if (frameBitmap != null) {
-                    val contentScale = when (scalingMode) {
-                        ScalingMode.STRETCH_FULL -> ContentScale.FillBounds
-                        ScalingMode.KEEP_ASPECT -> ContentScale.Fit
-                        ScalingMode.PIXEL_PERFECT -> ContentScale.Fit
+                    val filterQuality = if (smoothScaling && scalingMode != ScalingMode.PIXEL_PERFECT) {
+                        FilterQuality.Medium
+                    } else {
+                        FilterQuality.None
                     }
-                    val filterQuality = if (smoothScaling) FilterQuality.Medium else FilterQuality.None
                     BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                         val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                        val fw = frameBitmap.width.toFloat().coerceAtLeast(1f)
+                        val fh = frameBitmap.height.toFloat().coerceAtLeast(1f)
+
+                        val imageModifier = when (scalingMode) {
+                            ScalingMode.STRETCH_FULL -> Modifier.fillMaxSize()
+                            ScalingMode.FIT_SCREEN -> Modifier.fillMaxSize()
+                            ScalingMode.KEEP_ASPECT -> Modifier.fillMaxHeight().aspectRatio(fw / fh, matchHeightConstraintsFirst = true)
+                            ScalingMode.PIXEL_PERFECT -> {
+                                val intScale = floor(minOf(boxW / fw, boxH / fh)).toInt().coerceAtLeast(1)
+                                with(density) {
+                                    Modifier.size(
+                                        width = (fw * intScale).toDp().coerceAtMost(maxWidth),
+                                        height = (fh * intScale).toDp().coerceAtMost(maxHeight)
+                                    )
+                                }
+                            }
+                        }
+
+                        val contentScale = if (scalingMode == ScalingMode.STRETCH_FULL) {
+                            ContentScale.FillBounds
+                        } else {
+                            ContentScale.Fit
+                        }
+
                         Image(
                             bitmap = frameBitmap.asImageBitmap(),
                             contentDescription = "J2ME Game Screen",
                             contentScale = contentScale,
                             filterQuality = filterQuality,
-                            modifier = Modifier
-                                .fillMaxSize()
+                            modifier = imageModifier
                                 .pointerInput(frameBitmap.width, frameBitmap.height) {
-                                    detectTapGestures(
-                                        onPress = { offset ->
-                                            val jx = ((offset.x / boxW) * frameBitmap.width).toInt().coerceIn(0, frameBitmap.width - 1)
-                                            val jy = ((offset.y / boxH) * frameBitmap.height).toInt().coerceIn(0, frameBitmap.height - 1)
-                                            onPointerDown(jx, jy)
-                                            tryAwaitRelease()
-                                            onPointerUp(jx, jy)
+                                    awaitPointerEventScope {
+                                        var isDown = false
+                                        var lastX = 0
+                                        var lastY = 0
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull() ?: continue
+                                            val sw = size.width.toFloat().coerceAtLeast(1f)
+                                            val sh = size.height.toFloat().coerceAtLeast(1f)
+                                            val jx = ((ch.position.x / sw) * frameBitmap.width).toInt().coerceIn(0, frameBitmap.width - 1)
+                                            val jy = ((ch.position.y / sh) * frameBitmap.height).toInt().coerceIn(0, frameBitmap.height - 1)
+                                            if (ch.pressed) {
+                                                if (!isDown) {
+                                                    isDown = true
+                                                    onPointerDown(jx, jy)
+                                                } else if (jx != lastX || jy != lastY) {
+                                                    onPointerDrag(jx, jy)
+                                                }
+                                                lastX = jx
+                                                lastY = jy
+                                                ch.consume()
+                                            } else if (isDown) {
+                                                isDown = false
+                                                onPointerUp(jx, jy)
+                                            }
                                         }
-                                    )
+                                    }
                                 }
                         )
                     }
                 } else {
-                    Text("Initializing Display...", color = CyberCyan)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = CyberCyan, modifier = Modifier.size(28.dp))
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            if (strings.isArabic) "جاري تهيئة شاشة اللعبة..." else "Initializing Display...",
+                            color = CyberCyan
+                        )
+                    }
                 }
             }
         }

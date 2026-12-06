@@ -102,7 +102,7 @@ fun HomeScreen(
                     onClick = onOpenDrawer,
                     modifier = Modifier.testTag("menu_drawer_btn")
                 ) {
-                    Icon(Icons.Filled.Menu, contentDescription = "Menu")
+                    Icon(Icons.Filled.Menu, contentDescription = "Menu", tint = MaterialTheme.colorScheme.onBackground)
                 }
                 Image(
                     painter = painterResource(R.drawable.ic_app_emblem),
@@ -118,6 +118,7 @@ fun HomeScreen(
                         fontFamily = ChakraPetchFontFamily,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -132,7 +133,7 @@ fun HomeScreen(
                     onClick = { showSearchBar = !showSearchBar },
                     modifier = Modifier.testTag("home_search_btn")
                 ) {
-                    Icon(Icons.Filled.Search, contentDescription = "Search")
+                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.onBackground)
                 }
                 IconButton(
                     onClick = { onNavigate("favorites") },
@@ -144,13 +145,13 @@ fun HomeScreen(
                     onClick = onImportJar,
                     modifier = Modifier.testTag("home_import_btn")
                 ) {
-                    Icon(Icons.Filled.FileDownload, contentDescription = strings.importJar)
+                    Icon(Icons.Filled.FileDownload, contentDescription = strings.importJar, tint = MaterialTheme.colorScheme.onBackground)
                 }
                 IconButton(
                     onClick = { onNavigate("settings") },
                     modifier = Modifier.testTag("home_settings_btn")
                 ) {
-                    Icon(Icons.Filled.Settings, contentDescription = strings.emulatorSettings)
+                    Icon(Icons.Filled.Settings, contentDescription = strings.emulatorSettings, tint = MaterialTheme.colorScheme.onBackground)
                 }
             }
         }
@@ -434,10 +435,10 @@ private fun QuickNavTile(
     )
     Column(
         modifier = modifier
-            .width(92.dp)
-            .height(86.dp)
+            .width(96.dp)
+            .height(88.dp)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.94f))
             .border(1.3.dp, border, shape)
             .clickable(onClick = onClick)
             .padding(8.dp),
@@ -449,6 +450,7 @@ private fun QuickNavTile(
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center
@@ -469,7 +471,7 @@ private fun SectionHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
         TextButton(onClick = onAction) {
             Text(actionLabel, color = CyberCyan)
         }

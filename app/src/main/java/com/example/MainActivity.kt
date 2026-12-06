@@ -31,15 +31,22 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!viewModel.isGamepadCaptureActive) {
+            return super.dispatchKeyEvent(event)
+        }
         val handled = viewModel.gamepadManager.handleKeyEvent(
             event = event,
             onJ2meKeyDown = { code -> viewModel.engine.sendKeyDown(code) },
-            onJ2meKeyUp = { code -> viewModel.engine.sendKeyUp(code) }
+            onJ2meKeyUp = { code -> viewModel.engine.sendKeyUp(code) },
+            onJ2meKeyRepeat = { code -> viewModel.engine.sendKeyRepeat(code) }
         )
         return if (handled) true else super.dispatchKeyEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (!viewModel.isGamepadCaptureActive) {
+            return super.dispatchGenericMotionEvent(ev)
+        }
         val handled = viewModel.gamepadManager.handleMotionEvent(
             event = ev,
             onJ2meKeyDown = { code -> viewModel.engine.sendKeyDown(code) },

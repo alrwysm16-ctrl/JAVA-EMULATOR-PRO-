@@ -6,9 +6,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -23,8 +27,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -39,7 +45,8 @@ import com.example.ui.components.GameInfoDialog
 import com.example.ui.components.NeonBackground
 import com.example.ui.components.TelegramWelcomeDialog
 import com.example.ui.screens.*
-import com.example.ui.theme.CyberCyan
+import com.example.ui.theme.CardBorderPurple
+import com.example.ui.theme.ElectricLavender
 import com.example.ui.theme.JavaEmulatorProTheme
 import com.example.ui.theme.RetroGold
 import kotlinx.coroutines.launch
@@ -78,6 +85,11 @@ fun MainAppShell(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: "home"
     val isInPlayer = currentRoute == "player"
+    val isInOnline = currentRoute == "play_online"
+
+    LaunchedEffect(currentRoute) {
+        viewModel.isGamepadCaptureActive = (currentRoute == "player" || currentRoute == "gamepad_settings")
+    }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -161,13 +173,15 @@ fun MainAppShell(
         )
     }
 
+    // Complete 6-item bottom navigation with clear non-truncated labels
     val bottomNavItems = remember(strings) {
         listOf(
             DrawerNavItem("home", strings.home, Icons.Filled.Home),
-            DrawerNavItem("all_games", strings.allGames, Icons.Filled.SportsEsports),
-            DrawerNavItem("download_games", strings.downloadJavaGames, Icons.Filled.Download),
+            DrawerNavItem("all_games", strings.myGames, Icons.Filled.SportsEsports),
+            DrawerNavItem("download_games", strings.downloadGamesNav, Icons.Filled.Download),
             DrawerNavItem("play_online", strings.playOnline, Icons.Filled.Public),
-            DrawerNavItem("settings", strings.emulatorSettings, Icons.Filled.Settings)
+            DrawerNavItem("favorites", strings.favorites, Icons.Filled.Star),
+            DrawerNavItem("settings", strings.settingsNav, Icons.Filled.Settings)
         )
     }
 
@@ -178,11 +192,12 @@ fun MainAppShell(
         CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
             ModalNavigationDrawer(
                 drawerState = drawerState,
-                gesturesEnabled = !isInPlayer,
+                gesturesEnabled = !isInPlayer && !isInOnline,
                 drawerContent = {
                     ModalDrawerSheet(
                         modifier = Modifier.width(300.dp),
-                        drawerContainerColor = MaterialTheme.colorScheme.surface
+                        drawerContainerColor = MaterialTheme.colorScheme.surface,
+                        drawerContentColor = MaterialTheme.colorScheme.onSurface
                     ) {
                         Row(
                             modifier = Modifier
@@ -199,11 +214,20 @@ fun MainAppShell(
                             )
                             Spacer(Modifier.width(12.dp))
                             Column {
-                                Text("JAVA EMULATOR PRO", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("APK PLUS Edition", style = MaterialTheme.typography.labelSmall, color = RetroGold)
+                                Text(
+                                    "JAVA EMULATOR PRO",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    "APK PLUS Edition",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = RetroGold
+                                )
                             }
                         }
-                        HorizontalDivider()
+                        HorizontalDivider(color = CardBorderPurple.copy(alpha = 0.5f))
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(vertical = 8.dp)
@@ -211,10 +235,17 @@ fun MainAppShell(
                             items(drawerItems) { item ->
                                 val selected = currentRoute.substringBefore("?") == item.route.substringBefore("?")
                                 NavigationDrawerItem(
-                                    label = { Text(item.label) },
+                                    label = { Text(item.label, maxLines = 1) },
                                     selected = selected,
                                     onClick = { navigateTo(item.route) },
                                     icon = { Icon(item.icon, contentDescription = item.label) },
+                                    colors = NavigationDrawerItemDefaults.colors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f),
+                                        selectedIconColor = ElectricLavender,
+                                        selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurface
+                                    ),
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                                 )
                             }
@@ -223,29 +254,22 @@ fun MainAppShell(
                 }
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                    val isWide = maxWidth >= 640.dp
+                    val isWide = maxWidth >= 680.dp
+                    val screenWidth = maxWidth
                     NeonBackground {
                         Scaffold(
                             containerColor = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onBackground,
                             snackbarHost = { SnackbarHost(snackbarHostState) },
                             contentWindowInsets = if (isInPlayer) WindowInsets(0) else WindowInsets.safeDrawing,
                             bottomBar = {
                                 if (!isInPlayer && !isWide) {
-                                    NavigationBar(
-                                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                                        windowInsets = WindowInsets.navigationBars
-                                    ) {
-                                        bottomNavItems.forEach { item ->
-                                            val selected = currentRoute == item.route
-                                            NavigationBarItem(
-                                                selected = selected,
-                                                onClick = { navigateTo(item.route) },
-                                                icon = { Icon(item.icon, contentDescription = item.label) },
-                                                label = { Text(item.label, maxLines = 1) },
-                                                modifier = Modifier.testTag("nav_${item.route}")
-                                            )
-                                        }
-                                    }
+                                    NeonBottomNavigationBar(
+                                        items = bottomNavItems,
+                                        currentRoute = currentRoute,
+                                        screenWidth = screenWidth,
+                                        onNavigate = ::navigateTo
+                                    )
                                 }
                             }
                         ) { innerPadding ->
@@ -256,7 +280,8 @@ fun MainAppShell(
                             ) {
                                 if (!isInPlayer && isWide) {
                                     NavigationRail(
-                                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                        contentColor = MaterialTheme.colorScheme.onSurface
                                     ) {
                                         bottomNavItems.forEach { item ->
                                             val selected = currentRoute == item.route
@@ -264,7 +289,8 @@ fun MainAppShell(
                                                 selected = selected,
                                                 onClick = { navigateTo(item.route) },
                                                 icon = { Icon(item.icon, contentDescription = item.label) },
-                                                label = { Text(item.label, maxLines = 1) }
+                                                label = { Text(item.label, maxLines = 1, softWrap = false) },
+                                                modifier = Modifier.testTag("nav_${item.route}")
                                             )
                                         }
                                     }
@@ -403,7 +429,8 @@ fun MainAppShell(
                                                 onlineCatalog = onlineCatalog,
                                                 onBack = { navController.popBackStack() },
                                                 onToggleOnlineFavorite = viewModel::toggleOnlineFavorite,
-                                                onOpenExternal = viewModel::openExternalUrl
+                                                onOpenExternal = viewModel::openExternalUrl,
+                                                onNotify = viewModel::showMessage
                                             )
                                         }
 
@@ -575,6 +602,77 @@ fun MainAppShell(
                     },
                     onLater = { viewModel.dismissWelcomeDialog() }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NeonBottomNavigationBar(
+    items: List<DrawerNavItem>,
+    currentRoute: String,
+    screenWidth: androidx.compose.ui.unit.Dp,
+    onNavigate: (String) -> Unit
+) {
+    val itemMinWidth = (screenWidth / 6f).coerceAtLeast(80.dp)
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(width = 1.dp, color = CardBorderPurple.copy(alpha = 0.65f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items.forEach { item ->
+                val selected = currentRoute == item.route
+                val itemColor = if (selected) ElectricLavender else MaterialTheme.colorScheme.onSurfaceVariant
+                Column(
+                    modifier = Modifier
+                        .widthIn(min = itemMinWidth)
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                            else Color.Transparent
+                        )
+                        .then(
+                            if (selected) Modifier.border(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                                RoundedCornerShape(14.dp)
+                            ) else Modifier
+                        )
+                        .clickable { onNavigate(item.route) }
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("nav_${item.route}"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = item.icon,
+                        contentDescription = item.label,
+                        tint = itemColor,
+                        modifier = Modifier.size(21.dp)
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = item.label,
+                        color = if (selected) MaterialTheme.colorScheme.onSurface else itemColor,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }

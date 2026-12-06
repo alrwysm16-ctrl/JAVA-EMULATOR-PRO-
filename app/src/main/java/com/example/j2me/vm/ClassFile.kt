@@ -45,6 +45,7 @@ data class MethodInfo(
     val exceptionTable: List<ExceptionHandler>
 ) {
     val isStatic: Boolean get() = (accessFlags and 0x0008) != 0
+    val isSynchronized: Boolean get() = (accessFlags and 0x0020) != 0
     val isNative: Boolean get() = (accessFlags and 0x0100) != 0
     val isAbstract: Boolean get() = (accessFlags and 0x0400) != 0
 }
@@ -63,29 +64,43 @@ class ClassFile(
     val staticFields = hashMapOf<String, Any?>()
     @Volatile var clinitExecuted = false
 
-    fun getUtf8(index: Int): String = (constantPool[index] as? CpEntry.Utf8)?.value
+    private val methodLookup: Map<String, MethodInfo> = methods.associateBy { "${it.name}:${it.descriptor}" }
+    private val fieldLookup: Map<String, FieldInfo> = fields.associateBy { it.name }
+
+    val referencedClasses: Set<String> by lazy {
+        val set = linkedSetOf<String>()
+        for (entry in constantPool) {
+            if (entry is CpEntry.ClassRef) {
+                val utf = (constantPool.getOrNull(entry.nameIndex) as? CpEntry.Utf8)?.value
+                if (utf != null) set.add(utf)
+            }
+        }
+        set
+    }
+
+    fun getUtf8(index: Int): String = (constantPool.getOrNull(index) as? CpEntry.Utf8)?.value
         ?: error("Invalid UTF-8 constant pool index $index in $thisClass")
 
     fun getClassName(index: Int): String {
-        val ref = constantPool[index] as? CpEntry.ClassRef
+        val ref = constantPool.getOrNull(index) as? CpEntry.ClassRef
             ?: error("Invalid ClassRef at index $index in $thisClass")
         return getUtf8(ref.nameIndex)
     }
 
     fun getMemberRef(index: Int): Triple<String, String, String> {
-        val ref = constantPool[index] as? CpEntry.MemberRef
+        val ref = constantPool.getOrNull(index) as? CpEntry.MemberRef
             ?: error("Invalid MemberRef at index $index in $thisClass")
         val owner = getClassName(ref.classIndex)
-        val nat = constantPool[ref.nameAndTypeIndex] as? CpEntry.NameAndType
+        val nat = constantPool.getOrNull(ref.nameAndTypeIndex) as? CpEntry.NameAndType
             ?: error("Invalid NameAndType at ${ref.nameAndTypeIndex}")
         return Triple(owner, getUtf8(nat.nameIndex), getUtf8(nat.descriptorIndex))
     }
 
     fun findMethod(name: String, descriptor: String): MethodInfo? =
-        methods.firstOrNull { it.name == name && it.descriptor == descriptor }
+        methodLookup["$name:$descriptor"]
 
     fun findField(name: String): FieldInfo? =
-        fields.firstOrNull { it.name == name }
+        fieldLookup[name]
 
     companion object {
         fun parse(bytes: ByteArray): ClassFile {
@@ -101,7 +116,7 @@ class ClassFile(
             while (i < cpCount) {
                 val tag = dis.readUnsignedByte()
                 when (tag) {
-                    1 -> cp[i] = CpEntry.Utf8(dis.readUTF())
+                    1 -> cp[i] = CpEntry.Utf8(readModifiedUtf8(dis))
                     3 -> cp[i] = CpEntry.IntegerVal(dis.readInt())
                     4 -> cp[i] = CpEntry.FloatVal(dis.readFloat())
                     5 -> {
@@ -219,6 +234,22 @@ class ClassFile(
                 fields = fields,
                 methods = methods
             )
+        }
+
+        private fun readModifiedUtf8(dis: DataInputStream): String {
+            val utflen = dis.readUnsignedShort()
+            val raw = ByteArray(utflen)
+            dis.readFully(raw)
+            // Fast path: standard DataInputStream MUTF-8 decoding; fallback to UTF-8 if obfuscated bytes appear
+            return runCatching {
+                val prefixed = ByteArray(utflen + 2)
+                prefixed[0] = ((utflen ushr 8) and 0xFF).toByte()
+                prefixed[1] = (utflen and 0xFF).toByte()
+                System.arraycopy(raw, 0, prefixed, 2, utflen)
+                DataInputStream(ByteArrayInputStream(prefixed)).readUTF()
+            }.getOrElse {
+                String(raw, Charsets.UTF_8)
+            }
         }
 
         private fun skipFully(dis: DataInputStream, len: Int) {
