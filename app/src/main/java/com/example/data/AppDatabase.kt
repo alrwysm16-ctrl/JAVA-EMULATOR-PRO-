@@ -72,13 +72,64 @@ interface OnlineCatalogDao {
     suspend fun setFavorite(id: String, fav: Boolean)
 }
 
+@Dao
+interface GameProfileDao {
+    @Query("SELECT * FROM game_profiles ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<GameProfileEntity>>
+
+    @Query("SELECT * FROM game_profiles WHERE gameId = :gameId")
+    suspend fun getByGameId(gameId: String): GameProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(profile: GameProfileEntity)
+
+    @Query("DELETE FROM game_profiles WHERE gameId = :gameId")
+    suspend fun deleteByGameId(gameId: String)
+}
+
 @Database(
-    entities = [GameEntity::class, ExternalSiteEntity::class, OnlineCatalogItem::class],
-    version = 1,
+    entities = [
+        GameEntity::class,
+        ExternalSiteEntity::class,
+        OnlineCatalogItem::class,
+        GameProfileEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun gameDao(): GameDao
     abstract fun externalSiteDao(): ExternalSiteDao
     abstract fun onlineCatalogDao(): OnlineCatalogDao
+    abstract fun gameProfileDao(): GameProfileDao
+
+    companion object {
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `game_profiles` (
+                        `gameId` TEXT NOT NULL,
+                        `compatibilityProfileKey` TEXT NOT NULL DEFAULT 'auto',
+                        `width` INTEGER NOT NULL DEFAULT 240,
+                        `height` INTEGER NOT NULL DEFAULT 320,
+                        `scalingMode` TEXT NOT NULL DEFAULT 'keep_aspect',
+                        `fpsLimit` INTEGER NOT NULL DEFAULT 60,
+                        `speedMultiplier` REAL NOT NULL DEFAULT 1.0,
+                        `graphicsQualityKey` TEXT NOT NULL DEFAULT 'high',
+                        `enable3d` INTEGER NOT NULL DEFAULT 1,
+                        `enableMascot3d` INTEGER NOT NULL DEFAULT 1,
+                        `soundEnabled` INTEGER NOT NULL DEFAULT 1,
+                        `virtualMemoryMb` INTEGER NOT NULL DEFAULT 64,
+                        `allowNetworking` INTEGER NOT NULL DEFAULT 0,
+                        `useKeypadMode` INTEGER,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`gameId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+    }
 }
+

@@ -7,6 +7,7 @@ import com.example.j2me.engine.DiagnosticLogLevel
 import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.m3g.M3gNativeBridge
+import com.example.j2me.m3g.MascotCapsuleBridge
 import com.example.j2me.vm.VmArray
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
@@ -157,6 +158,14 @@ class MidpRuntime(
         M3gNativeBridge(::lookupResource, ::asJavaString)
     }
 
+    private val mascotBridge: MascotCapsuleBridge by lazy {
+        MascotCapsuleBridge(::lookupResource, ::asJavaString)
+    }
+
+    @Volatile
+    var lastPlatformRequestUrl: String? = null
+        private set
+
     internal fun asJavaString(v: Any?): String? = when (v) {
         is String -> v
         is VmObject -> (v.nativeObj as? String) ?: (v.fields["_str"] as? String)
@@ -209,6 +218,23 @@ class MidpRuntime(
     fun resolveBuiltInStaticField(owner: String, fieldName: String): Any? {
         if (owner.startsWith("javax/microedition/m3g/")) {
             return m3gBridge.resolveStaticField(owner, fieldName)
+        }
+        if (owner.startsWith("com/mascotcapsule/micro3d/v3/")) {
+            return mascotBridge.resolveStaticField(fieldName)
+        }
+        if (owner == "javax/microedition/media/control/ToneControl") {
+            return when (fieldName) {
+                "VERSION" -> (-2).toByte().toInt()
+                "TEMPO" -> (-3).toByte().toInt()
+                "RESOLUTION" -> (-4).toByte().toInt()
+                "BLOCK_START" -> (-5).toByte().toInt()
+                "BLOCK_END" -> (-6).toByte().toInt()
+                "PLAY_BLOCK" -> (-7).toByte().toInt()
+                "SET_VOLUME" -> (-8).toByte().toInt()
+                "REPEAT" -> (-9).toByte().toInt()
+                "SILENCE" -> (-1).toByte().toInt()
+                else -> 0
+            }
         }
         return when (owner) {
             "java/lang/System" -> when (fieldName) {
@@ -604,7 +630,39 @@ class MidpRuntime(
         args: List<Any?>
     ): Pair<Boolean, Any?> {
         if (owner.startsWith("javax/microedition/m3g/")) {
+            if (!emulationConfig.enable3d && name == "render") {
+                return true to Unit
+            }
             return m3gBridge.invokeNative(owner, name, desc, receiver, args)
+        }
+        if (owner.startsWith("com/mascotcapsule/")) {
+            if (!emulationConfig.enableMascot3d && (name == "renderFigure" || name == "drawFigure" || name == "renderPrimitives")) {
+                return true to Unit
+            }
+            return mascotBridge.invokeNative(owner, name, desc, receiver, args)
+        }
+        if (owner == "javax/microedition/io/HttpConnection") {
+            return VendorAndCldcExtension.handleHttpConnection(name, receiver, args, ::asJavaString)
+        }
+        if (owner == "javax/microedition/media/control/ToneControl" ||
+            owner.startsWith("com/samsung/") ||
+            owner.startsWith("com/siemens/") ||
+            owner.startsWith("com/motorola/") ||
+            owner.startsWith("com/sonyericsson/") ||
+            owner.startsWith("javax/bluetooth/") ||
+            owner.startsWith("javax/microedition/location/") ||
+            owner.startsWith("javax/microedition/pim/") ||
+            owner.startsWith("javax/microedition/m2g/")
+        ) {
+            return VendorAndCldcExtension.handleVendorOrOptionalApi(
+                owner = owner,
+                name = name,
+                receiver = receiver,
+                args = args,
+                audioPlayer = audioPlayer,
+                onVibrate = onVibrate,
+                asJavaString = ::asJavaString
+            )
         }
         // java/lang/Object
         if (owner == "java/lang/Object") {
@@ -668,11 +726,17 @@ class MidpRuntime(
                         n.startsWith("javax/microedition/rms/") ||
                         n.startsWith("javax/microedition/media/") ||
                         n.startsWith("javax/microedition/m3g/") ||
+                        n.startsWith("com/mascotcapsule/") ||
                         n.startsWith("javax/microedition/io/Connector") ||
+                        n.startsWith("javax/microedition/io/HttpConnection") ||
                         n.startsWith("javax/microedition/io/file/") ||
-                        n.startsWith("com/nokia/mid/")
+                        n.startsWith("com/nokia/mid/") ||
+                        n.startsWith("com/samsung/") ||
+                        n.startsWith("com/siemens/") ||
+                        n.startsWith("com/motorola/") ||
+                        n.startsWith("com/sonyericsson/")
                     if (loaded == null && !isKnownBuiltIn) {
-                        throw VmThrownException(VmObject("java/lang/ClassNotFoundException", hashMapOf("detailMessage" to n)))
+                        DiagnosticsLogger.log("VM", "Class.forName fallback: $n", DiagnosticLogLevel.WARN)
                     }
                     true to VmObject("java/lang/Class", hashMapOf("name" to n))
                 }
@@ -1204,12 +1268,17 @@ class MidpRuntime(
                 "getInstance" -> true to VmObject("java/util/Calendar", nativeObj = Calendar.getInstance())
                 "get" -> true to cal.get(VmArray.toInt(args[0]))
                 "set" -> { cal.set(VmArray.toInt(args[0]), VmArray.toInt(args[1])); true to Unit }
+                "add" -> { cal.add(VmArray.toInt(args[0]), VmArray.toInt(args[1])); true to Unit }
+                "roll" -> { cal.roll(VmArray.toInt(args[0]), VmArray.toInt(args[1]) != 0); true to Unit }
+                "getActualMaximum" -> true to cal.getActualMaximum(VmArray.toInt(args[0]))
                 "getTime" -> true to VmObject("java/util/Date", hashMapOf("time" to cal.timeInMillis))
                 "setTime" -> {
                     val d = args[0] as? VmObject
                     cal.time = Date((d?.fields?.get("time") as? Long) ?: System.currentTimeMillis())
                     true to Unit
                 }
+                "getTimeInMillis" -> true to cal.timeInMillis
+                "setTimeInMillis" -> { cal.timeInMillis = VmArray.toLong(args[0]); true to Unit }
                 else -> false to null
             }
         }
@@ -1317,6 +1386,7 @@ class MidpRuntime(
                 "size" -> true to map.size
                 "isEmpty" -> true to (if (map.isEmpty()) 1 else 0)
                 "clear" -> { map.clear(); true to Unit }
+                "rehash" -> true to Unit
                 "keys" -> true to VmObject("java/util/Enumeration", nativeObj = map.keys.toList().iterator())
                 "elements" -> true to VmObject("java/util/Enumeration", nativeObj = map.values.toList().iterator())
                 else -> false to null
@@ -1459,17 +1529,25 @@ class MidpRuntime(
             }
         }
 
-        if (owner == "java/io/InputStreamReader") {
+        if (owner == "java/io/InputStreamReader" || owner == "java/io/BufferedReader") {
             val obj = receiver as VmObject
             return when (name) {
                 "<init>" -> {
-                    val ins = asInputStream(args.firstOrNull()) ?: ByteArrayInputStream(ByteArray(0))
-                    val enc = asJavaString(args.getOrNull(1))
-                    val cs = runCatching { if (enc != null) Charset.forName(enc) else Charsets.UTF_8 }.getOrDefault(Charsets.UTF_8)
-                    obj.nativeObj = BufferedReader(InputStreamReader(ins, cs))
+                    val arg0 = args.firstOrNull()
+                    val existingReader = (arg0 as? VmObject)?.nativeObj as? BufferedReader
+                    if (existingReader != null) {
+                        obj.nativeObj = existingReader
+                    } else {
+                        val ins = asInputStream(arg0) ?: ByteArrayInputStream(ByteArray(0))
+                        val enc = asJavaString(args.getOrNull(1))
+                        val cs = runCatching { if (enc != null) Charset.forName(enc) else Charsets.UTF_8 }.getOrDefault(Charsets.UTF_8)
+                        obj.nativeObj = BufferedReader(InputStreamReader(ins, cs))
+                    }
                     true to Unit
                 }
                 "read" -> true to ((obj.nativeObj as? BufferedReader)?.read() ?: -1)
+                "readLine" -> true to (obj.nativeObj as? BufferedReader)?.readLine()
+                "ready" -> true to (if ((obj.nativeObj as? BufferedReader)?.ready() == true) 1 else 0)
                 "close" -> { (obj.nativeObj as? BufferedReader)?.close(); true to Unit }
                 else -> false to null
             }
@@ -1545,7 +1623,7 @@ class MidpRuntime(
             }
         }
 
-        // javax/microedition/io/Connector & JSR-75 sandboxed FileConnection
+        // javax/microedition/io/Connector & JSR-75 sandboxed FileConnection + HttpConnection
         if (owner == "javax/microedition/io/Connector") {
             val url = asJavaString(args.firstOrNull()) ?: ""
             if (url.startsWith("file://", ignoreCase = true) && sandboxRootDir != null) {
@@ -1553,7 +1631,7 @@ class MidpRuntime(
                     ?: throw VmThrownException(VmObject("java/lang/SecurityException", hashMapOf("detailMessage" to "Invalid file path")))
                 return true to VmObject("javax/microedition/io/file/FileConnection", nativeObj = resolved)
             }
-            throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to "Network connections disabled in offline J2ME runtime")))
+            return true to VendorAndCldcExtension.openGcfConnection(url, emulationConfig.allowNetworking)
         }
 
         if (owner == "javax/microedition/io/file/FileSystemRegistry") {
@@ -1618,7 +1696,14 @@ class MidpRuntime(
                     throw VmStoppedException()
                 }
                 "notifyPaused", "resumeRequest" -> true to Unit
-                "platformRequest" -> true to 0
+                "platformRequest" -> {
+                    val reqUrl = asJavaString(args.firstOrNull())
+                    if (!reqUrl.isNullOrBlank()) {
+                        lastPlatformRequestUrl = reqUrl
+                        DiagnosticsLogger.log("MIDLET", "platformRequest($reqUrl)", DiagnosticLogLevel.INFO)
+                    }
+                    true to 0
+                }
                 else -> false to null
             }
         }
@@ -2677,13 +2762,17 @@ class MidpRuntime(
                 "getDuration" -> true to ((pObj?.nativeObj as? MediaPlayer)?.let { runCatching { it.duration * 1000L }.getOrDefault(1_000_000L) } ?: 1_000_000L)
                 "getState" -> true to (pObj?.fields?.get("_state") as? Int ?: 300)
                 "getControl" -> {
-                    val ctrl = VmObject("javax/microedition/media/control/VolumeControl").apply {
-                        nativeObj = pObj?.nativeObj
+                    val ctrlType = asJavaString(args.firstOrNull()) ?: ""
+                    val ctrl = if (ctrlType.contains("ToneControl", ignoreCase = true)) {
+                        VmObject("javax/microedition/media/control/ToneControl")
+                    } else {
+                        VmObject("javax/microedition/media/control/VolumeControl").apply { nativeObj = pObj?.nativeObj }
                     }
                     true to ctrl
                 }
-                "getControls" -> true to VmArray.references("javax/microedition/media/Control", 1).apply {
+                "getControls" -> true to VmArray.references("javax/microedition/media/Control", 2).apply {
                     setAt(0, VmObject("javax/microedition/media/control/VolumeControl").apply { nativeObj = pObj?.nativeObj })
+                    setAt(1, VmObject("javax/microedition/media/control/ToneControl"))
                 }
                 else -> false to null
             }

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
@@ -29,11 +30,13 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -50,6 +53,7 @@ import com.example.j2me.engine.EmulatorSessionState
 import com.example.j2me.engine.GameSessionPhase
 import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.PerGameOverride
+import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
 import com.example.ui.AppStrings
 import com.example.ui.MainViewModel
 import com.example.ui.components.AssistBadge
@@ -58,6 +62,7 @@ import com.example.ui.components.VirtualControllerOverlay
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.RetroGold
 import kotlin.math.floor
 
@@ -81,14 +86,25 @@ fun PlayerScreen(
     val gamepadState by viewModel.gamepadState.collectAsStateWithLifecycle()
     val layoutsMap by viewModel.customLayoutsMap.collectAsStateWithLifecycle()
     val perGameOverrides by viewModel.perGameOverrides.collectAsStateWithLifecycle()
+    val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
+    val emulationSpeed by viewModel.emulationSpeed.collectAsStateWithLifecycle()
+    val isRecordingFrames by viewModel.isRecordingFrames.collectAsStateWithLifecycle()
+    val autoTryStatus by viewModel.autoTryStatus.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboardManager.current
 
     val currentOverride = activeGame?.id?.let { perGameOverrides[it] }
 
     var isFullscreen by remember { mutableStateOf(false) }
     var showQuickMenu by remember { mutableStateOf(false) }
     var showPerGameDialog by remember { mutableStateOf(false) }
+    var showDebugHud by remember(settings.showFpsCounter) { mutableStateOf(settings.showFpsCounter) }
     var zoomFactor by remember { mutableFloatStateOf(1.0f) }
-    var localScaling by remember(settings.scalingMode) { mutableStateOf(settings.scalingMode) }
+    var localScaling by remember(settings.scalingMode, currentOverride?.scalingMode) {
+        val overrideMode = currentOverride?.scalingMode?.let { key ->
+            ScalingMode.entries.firstOrNull { it.name.equals(key, ignoreCase = true) }
+        }
+        mutableStateOf(overrideMode ?: settings.scalingMode)
+    }
     var localSmooth by remember(settings.smoothScaling) { mutableStateOf(settings.smoothScaling) }
     var localScanlines by remember(settings.scanlines) { mutableStateOf(settings.scanlines) }
     var localCrt by remember(settings.crtFilter) { mutableStateOf(settings.crtFilter) }
@@ -100,6 +116,43 @@ fun PlayerScreen(
                 null -> settings.controllerMode
             }
         )
+    }
+
+    val formatErrorReport: (EmulatorSessionState.Error) -> String = { err ->
+        buildString {
+            appendLine("=== JAVA EMULATOR PRO ERROR REPORT ===")
+            appendLine("Game: ${activeGame?.title ?: "Unknown"} (${activeGame?.id ?: "-"})")
+            appendLine("Stage: ${err.stage}")
+            if (err.failedClassMethod.isNotBlank()) {
+                appendLine("Method: ${err.failedClassMethod}")
+            }
+            appendLine("Message: ${err.message}")
+            if (err.traceback.isNotBlank()) {
+                appendLine("--- VM Traceback ---")
+                appendLine(err.traceback)
+            }
+            appendLine()
+            appendLine(viewModel.buildDiagnosticsReportText())
+        }
+    }
+
+    val copyErrorReport: (EmulatorSessionState.Error) -> Unit = { err ->
+        clipboard.setText(AnnotatedString(formatErrorReport(err)))
+        viewModel.showMessage(if (strings.isArabic) "تم نسخ تقرير الخطأ" else "Copied error report")
+    }
+
+    val shareErrorReport: (EmulatorSessionState.Error) -> Unit = { err ->
+        val text = formatErrorReport(err)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "JAVA EMULATOR PRO Log - ${activeGame?.title ?: "Game"}")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, if (strings.isArabic) "مشاركة سجل الخطأ" else "Share Error Log"))
+        }.onFailure {
+            copyErrorReport(err)
+        }
     }
 
     val hasPhysicalGamepad = gamepadState.connectedDevices.isNotEmpty()
@@ -249,11 +302,20 @@ fun PlayerScreen(
                         scanlines = localScanlines,
                         crtFilter = localCrt,
                         zoomFactor = zoomFactor,
+                        showDebugHud = showDebugHud,
+                        diagnosticsSnapshot = diagnosticsSnapshot,
+                        emulationSpeed = emulationSpeed,
+                        isRecordingFrames = isRecordingFrames,
+                        autoTryStatus = autoTryStatus,
                         strings = strings,
                         onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
                         onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                         onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
                         onRetry = { viewModel.engine.restart() },
+                        onRetryWithProfile = { prof -> viewModel.retryWithProfile(prof) },
+                        onAutoTryProfiles = { viewModel.startAutoTryProfiles() },
+                        onCopyErrorReport = copyErrorReport,
+                        onShareErrorReport = shareErrorReport,
                         onStopAndReset = {
                             viewModel.stopAndResetEngine()
                             onExitPlayer()
@@ -308,11 +370,20 @@ fun PlayerScreen(
                             scanlines = localScanlines,
                             crtFilter = localCrt,
                             zoomFactor = zoomFactor,
+                            showDebugHud = showDebugHud,
+                            diagnosticsSnapshot = diagnosticsSnapshot,
+                            emulationSpeed = emulationSpeed,
+                            isRecordingFrames = isRecordingFrames,
+                            autoTryStatus = autoTryStatus,
                             strings = strings,
                             onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
                             onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                             onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
                             onRetry = { viewModel.engine.restart() },
+                            onRetryWithProfile = { prof -> viewModel.retryWithProfile(prof) },
+                            onAutoTryProfiles = { viewModel.startAutoTryProfiles() },
+                            onCopyErrorReport = copyErrorReport,
+                            onShareErrorReport = shareErrorReport,
                             onStopAndReset = {
                                 viewModel.stopAndResetEngine()
                                 onExitPlayer()
@@ -380,6 +451,17 @@ fun PlayerScreen(
                         OutlinedButton(onClick = { viewModel.captureScreenshot(); showQuickMenu = false }, modifier = Modifier.weight(1f)) {
                             Text(if (strings.isArabic) "لقطة شاشة" else "Shot", maxLines = 1)
                         }
+                        OutlinedButton(
+                            onClick = { viewModel.toggleFrameRecording(); showQuickMenu = false },
+                            modifier = Modifier.weight(1f).testTag("player_record_frames_btn")
+                        ) {
+                            Text(
+                                text = if (isRecordingFrames) (if (strings.isArabic) "إيقاف التسجيل" else "Stop Rec")
+                                else (if (strings.isArabic) "تسجيل" else "Rec"),
+                                color = if (isRecordingFrames) CoralAlert else CyberCyan,
+                                maxLines = 1
+                            )
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
@@ -404,6 +486,16 @@ fun PlayerScreen(
                         }
                     }
                     HorizontalDivider()
+                    Text(if (strings.isArabic) "سرعة المحاكاة" else "Emulation Speed", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf(0.5f to "0.5x", 1.0f to "1x", 1.5f to "1.5x", 2.0f to "2x", 3.0f to "Turbo")) { (spd, lbl) ->
+                            FilterChip(
+                                selected = kotlin.math.abs(emulationSpeed - spd) < 0.05f,
+                                onClick = { viewModel.setEmulationSpeed(spd) },
+                                label = { Text(lbl, maxLines = 1) }
+                            )
+                        }
+                    }
                     Text(if (strings.isArabic) "وضع التحكم" else "Controller Mode", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(
@@ -442,10 +534,17 @@ fun PlayerScreen(
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = !localSmooth, onClick = { localSmooth = !localSmooth }, label = { Text("Crisp") })
-                        FilterChip(selected = localScanlines, onClick = { localScanlines = !localScanlines }, label = { Text("Scanlines") })
-                        FilterChip(selected = localCrt, onClick = { localCrt = !localCrt }, label = { Text("CRT") })
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = showDebugHud,
+                                onClick = { showDebugHud = !showDebugHud },
+                                label = { Text("FPS/RAM HUD") }
+                            )
+                        }
+                        item { FilterChip(selected = !localSmooth, onClick = { localSmooth = !localSmooth }, label = { Text("Crisp") }) }
+                        item { FilterChip(selected = localScanlines, onClick = { localScanlines = !localScanlines }, label = { Text("Scanlines") }) }
+                        item { FilterChip(selected = localCrt, onClick = { localCrt = !localCrt }, label = { Text("CRT") }) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
@@ -568,6 +667,12 @@ private fun PerGameConfigDialog(
     var width by remember { mutableIntStateOf(initial?.width ?: defaultWidth) }
     var height by remember { mutableIntStateOf(initial?.height ?: defaultHeight) }
     var keypadPref by remember { mutableStateOf(initial?.useKeypadMode) }
+    var speed by remember { mutableFloatStateOf(initial?.speedMultiplier ?: 1.0f) }
+    var scalingKey by remember { mutableStateOf(initial?.scalingMode ?: "keep_aspect") }
+    var enable3d by remember { mutableStateOf(initial?.enable3d ?: true) }
+    var soundOn by remember { mutableStateOf(initial?.soundEnabled ?: true) }
+    var allowNet by remember { mutableStateOf(initial?.allowNetworking ?: false) }
+    var vmemMb by remember { mutableIntStateOf(initial?.virtualMemoryMb ?: 64) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -588,9 +693,15 @@ private fun PerGameConfigDialog(
                     }
                 }
                 Text(if (ar) "حد الإطارات (FPS)" else "FPS Limit", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(30, 45, 60).forEach { f ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(listOf(30, 45, 60, 90, 120)) { f ->
                         FilterChip(selected = fps == f, onClick = { fps = f }, label = { Text("$f FPS") })
+                    }
+                }
+                Text(if (ar) "السرعة (Speed)" else "Emulation Speed", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(listOf(0.5f to "0.5x", 1.0f to "1x", 1.5f to "1.5x", 2.0f to "2x", 3.0f to "3x")) { (spd, lbl) ->
+                        FilterChip(selected = kotlin.math.abs(speed - spd) < 0.05f, onClick = { speed = spd }, label = { Text(lbl) })
                     }
                 }
                 Text(if (ar) "جودة الرسوميات" else "Graphics Quality", style = MaterialTheme.typography.labelLarge)
@@ -605,7 +716,7 @@ private fun PerGameConfigDialog(
                 }
                 Text(if (ar) "دقة الشاشة لهذه اللعبة" else "Resolution", style = MaterialTheme.typography.labelLarge)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(listOf(128 to 160, 176 to 208, 240 to 320, 320 to 240)) { (w, h) ->
+                    items(listOf(128 to 160, 176 to 208, 240 to 320, 320 to 240, 360 to 640)) { (w, h) ->
                         FilterChip(
                             selected = width == w && height == h,
                             onClick = { width = w; height = h },
@@ -613,6 +724,39 @@ private fun PerGameConfigDialog(
                         )
                     }
                 }
+                Text(if (ar) "التحجيم (Scaling)" else "Scaling Mode", style = MaterialTheme.typography.labelLarge)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ScalingMode.entries) { sm ->
+                        FilterChip(
+                            selected = scalingKey.equals(sm.name, ignoreCase = true),
+                            onClick = { scalingKey = sm.name.lowercase() },
+                            label = { Text(if (ar) sm.ar else sm.en, maxLines = 1) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = enable3d,
+                        onClick = { enable3d = !enable3d },
+                        label = { Text(if (ar) "رسوميات 3D" else "3D / M3G") }
+                    )
+                    FilterChip(
+                        selected = soundOn,
+                        onClick = { soundOn = !soundOn },
+                        label = { Text(if (ar) "الصوت" else "Sound") }
+                    )
+                    FilterChip(
+                        selected = allowNet,
+                        onClick = { allowNet = !allowNet },
+                        label = { Text(if (ar) "الشبكة HTTP" else "Network") }
+                    )
+                }
+                Text("${if (ar) "الذاكرة الافتراضية" else "Virtual RAM"}: $vmemMb MB", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = vmemMb.toFloat().coerceIn(16f, 128f),
+                    onValueChange = { vmemMb = it.toInt() },
+                    valueRange = 16f..128f
+                )
                 Text(if (ar) "نمط التحكم الافتراضي" else "Default Controller", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = keypadPref == null, onClick = { keypadPref = null }, label = { Text(if (ar) "تلقائي" else "Auto") })
@@ -631,7 +775,13 @@ private fun PerGameConfigDialog(
                         fpsLimit = fps,
                         compatibilityProfileKey = profile.key,
                         graphicsQualityKey = quality.key,
-                        useKeypadMode = keypadPref
+                        virtualMemoryMb = vmemMb,
+                        useKeypadMode = keypadPref,
+                        speedMultiplier = speed,
+                        allowNetworking = allowNet,
+                        enable3d = enable3d,
+                        soundEnabled = soundOn,
+                        scalingMode = scalingKey
                     )
                 )
             }) {
@@ -660,15 +810,25 @@ private fun J2meDisplayViewport(
     scanlines: Boolean,
     crtFilter: Boolean,
     zoomFactor: Float,
+    showDebugHud: Boolean,
+    diagnosticsSnapshot: RuntimeDiagnosticsSnapshot,
+    emulationSpeed: Float,
+    isRecordingFrames: Boolean,
+    autoTryStatus: String?,
     strings: AppStrings,
     onPointerDown: (Int, Int) -> Unit,
     onPointerDrag: (Int, Int) -> Unit,
     onPointerUp: (Int, Int) -> Unit,
     onRetry: () -> Unit,
+    onRetryWithProfile: (CompatibilityProfile) -> Unit,
+    onAutoTryProfiles: () -> Unit,
+    onCopyErrorReport: (EmulatorSessionState.Error) -> Unit,
+    onShareErrorReport: (EmulatorSessionState.Error) -> Unit,
     onStopAndReset: () -> Unit
 ) {
     val shape = RoundedCornerShape(if (crtFilter) 24.dp else 12.dp)
     val density = LocalDensity.current
+    var showTraceback by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -696,7 +856,7 @@ private fun J2meDisplayViewport(
                         Spacer(Modifier.height(6.dp))
                     }
                     Text(
-                        text = if (strings.isArabic) session.phase.labelAr else session.phase.labelEn,
+                        text = autoTryStatus ?: if (strings.isArabic) session.phase.labelAr else session.phase.labelEn,
                         color = CyberCyan,
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -720,26 +880,119 @@ private fun J2meDisplayViewport(
                 }
             }
             is EmulatorSessionState.Error -> {
-                NeonCard(modifier = Modifier.padding(16.dp), accentColor = CoralAlert) {
-                    Text(if (strings.isArabic) "تعذر تشغيل اللعبة" else "MIDlet Runtime Error", color = CoralAlert, fontWeight = FontWeight.Bold)
+                val ar = strings.isArabic
+                NeonCard(
+                    modifier = Modifier
+                        .padding(12.dp)
+                        .verticalScroll(rememberScrollState()),
+                    accentColor = CoralAlert
+                ) {
+                    Text(
+                        if (ar) "تعذر تشغيل اللعبة (Smart Error)" else "MIDlet Runtime Error",
+                        color = CoralAlert,
+                        fontWeight = FontWeight.Bold
+                    )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "${if (strings.isArabic) "المرحلة:" else "Stage:"} ${session.stage}",
+                        text = "${if (ar) "المرحلة:" else "Stage:"} ${session.stage}",
                         style = MaterialTheme.typography.labelSmall,
                         color = RetroGold
                     )
+                    if (session.failedClassMethod.isNotBlank()) {
+                        Text(
+                            text = session.failedClassMethod,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = CyberCyan
+                        )
+                    }
                     Spacer(Modifier.height(6.dp))
-                    Text(session.message, style = MaterialTheme.typography.bodyMedium, color = Color.White)
-                    Spacer(Modifier.height(12.dp))
+                    Text(session.message, style = MaterialTheme.typography.bodySmall, color = Color.White)
+
+                    if (session.traceback.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = { showTraceback = !showTraceback },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (showTraceback) (if (ar) "إخفاء التفاصيل ▲" else "Hide Traceback ▲")
+                                else (if (ar) "عرض سجل الاستدعاء ▼" else "Show Traceback ▼"),
+                                color = CyberCyan,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        if (showTraceback) {
+                            Text(
+                                text = session.traceback,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = Color(0xFFCBD5E1),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0x66000000), RoundedCornerShape(8.dp))
+                                    .padding(8.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = if (ar) "إعادة المحاولة بملف توافق آخر:" else "Retry with Different Profile:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFCBD5E1)
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(
+                            listOf(
+                                CompatibilityProfile.NOKIA,
+                                CompatibilityProfile.NOKIA_S40,
+                                CompatibilityProfile.NOKIA_S60,
+                                CompatibilityProfile.SONY_ERICSSON,
+                                CompatibilityProfile.SAMSUNG,
+                                CompatibilityProfile.MOTOROLA
+                            )
+                        ) { prof ->
+                            AssistChip(
+                                onClick = { onRetryWithProfile(prof) },
+                                label = { Text(if (ar) prof.labelAr else prof.labelEn, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { onCopyErrorReport(session) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (ar) "نسخ التقرير" else "Copy", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onShareErrorReport(session) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (ar) "مشاركة" else "Share Log", maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Button(
+                        onClick = onAutoTryProfiles,
+                        modifier = Modifier.fillMaxWidth().testTag("player_error_autotry_btn"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyberCyan, contentColor = Color.Black)
+                    ) {
+                        Text(if (ar) "تجربة الملفات تلقائياً (Auto-Try)" else "Auto-Try Profiles", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(onClick = onRetry, modifier = Modifier.weight(1f)) {
-                            Text(if (strings.isArabic) "إعادة المحاولة" else "Retry", maxLines = 1)
+                            Text(if (ar) "إعادة المحاولة" else "Retry", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onStopAndReset,
                             modifier = Modifier.weight(1f).testTag("player_error_reset_btn")
                         ) {
-                            Text(if (strings.isArabic) "إيقاف وإعادة ضبط" else "Stop & Reset", color = CoralAlert, maxLines = 1)
+                            Text(if (ar) "إيقاف وإعادة ضبط" else "Stop & Reset", color = CoralAlert, maxLines = 1)
                         }
                     }
                 }
@@ -832,6 +1085,37 @@ private fun J2meDisplayViewport(
                             color = CyberCyan
                         )
                     }
+                }
+            }
+        }
+
+        // Optional Debug FPS + Heap RAM + Recording HUD overlay
+        if (showDebugHud && session is EmulatorSessionState.Running) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .background(Color(0xAA0C0618), RoundedCornerShape(8.dp))
+                    .border(1.dp, CyberCyan.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .testTag("player_debug_hud"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${session.realFps} FPS • ${diagnosticsSnapshot.heapUsedMb}/${diagnosticsSnapshot.heapMaxMb}MB • ${emulationSpeed}x",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = NeonEmerald
+                )
+                if (isRecordingFrames) {
+                    Text(
+                        text = "● REC",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = CoralAlert,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }

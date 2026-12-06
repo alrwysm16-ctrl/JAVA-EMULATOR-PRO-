@@ -42,11 +42,13 @@ class EmulatorRepository(
     private val gameDao = db.gameDao()
     private val siteDao = db.externalSiteDao()
     private val onlineDao = db.onlineCatalogDao()
+    private val profileDao = db.gameProfileDao()
 
     val allGames: Flow<List<GameEntity>> = gameDao.observeAllGames()
     val downloadSites: Flow<List<ExternalSiteEntity>> = siteDao.observeBySection("DOWNLOAD")
     val onlineSites: Flow<List<ExternalSiteEntity>> = siteDao.observeBySection("ONLINE")
     val onlineCatalog: Flow<List<OnlineCatalogItem>> = onlineDao.observeAll()
+    val gameProfiles: Flow<List<GameProfileEntity>> = profileDao.observeAll()
 
     suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
         val existingGames = gameDao.getAllOnce()
@@ -82,7 +84,18 @@ class EmulatorRepository(
         g.coverImagePath?.let { File(it).delete() }
         File(context.filesDir, "rms/$id").deleteRecursively()
         JarIndexCache(context.filesDir).invalidate(id)
+        profileDao.deleteByGameId(id)
         gameDao.deleteById(id)
+    }
+
+    suspend fun getGameProfile(gameId: String): GameProfileEntity? = profileDao.getByGameId(gameId)
+
+    suspend fun saveGameProfile(profile: GameProfileEntity) {
+        profileDao.upsert(profile.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun deleteGameProfile(gameId: String) {
+        profileDao.deleteByGameId(gameId)
     }
 
     suspend fun loadJarBytesForGame(game: GameEntity): ByteArray? = withContext(Dispatchers.IO) {
@@ -102,8 +115,9 @@ class EmulatorRepository(
     ): ImportResult = withContext(Dispatchers.IO) {
         runCatching {
             val fileName = resolveFileName(uri) ?: "game.jar"
-            val maxBytes = if (fileName.lowercase().endsWith(".jad")) 2 * 1024 * 1024 else MAX_IMPORT_JAR_BYTES
-            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+            val isJad = fileName.lowercase().endsWith(".jad")
+            val maxBytes = if (isJad) 2 * 1024 * 1024 else MAX_IMPORT_JAR_BYTES
+            var bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
                 readStreamBounded(stream, maxBytes)
             } ?: return@withContext ImportResult.Error("Unable to read selected file")
 
@@ -111,12 +125,29 @@ class EmulatorRepository(
                 return@withContext ImportResult.Error("Selected file is empty (0 bytes)")
             }
 
-            if (fileName.lowercase().endsWith(".jad")) {
-                val jadMap = JarPackageParser.parseJadText(bytes.toString(Charsets.UTF_8))
-                val name = jadMap["MIDlet-Name"] ?: fileName.removeSuffix(".jad")
-                return@withContext ImportResult.Error(
-                    "JAD parsed ($name). Select the matching .JAR file to launch or import."
-                )
+            var mergedJadAttrs = pairedJadAttributes
+            var savedJadText: String? = null
+            if (isJad) {
+                val jadText = bytes.toString(Charsets.UTF_8)
+                val jadMap = JarPackageParser.parseJadText(jadText)
+                mergedJadAttrs = jadMap + pairedJadAttributes
+                val name = jadMap["MIDlet-Name"] ?: fileName.substringBeforeLast('.')
+                val jarUrl = jadMap["MIDlet-Jar-URL"]?.trim()
+                if (jarUrl != null && (jarUrl.startsWith("http://", ignoreCase = true) || jarUrl.startsWith("https://", ignoreCase = true))) {
+                    val downloaded = runCatching { downloadUrlBounded(jarUrl, MAX_IMPORT_JAR_BYTES) }.getOrNull()
+                    if (downloaded != null && downloaded.size >= 4 && downloaded[0] == 0x50.toByte() && downloaded[1] == 0x4B.toByte()) {
+                        bytes = downloaded
+                        savedJadText = jadText
+                    } else {
+                        return@withContext ImportResult.Error(
+                            "JAD parsed ($name). OTA download from $jarUrl failed; please select the .JAR file directly."
+                        )
+                    }
+                } else {
+                    return@withContext ImportResult.Error(
+                        "JAD parsed ($name). Select the matching .JAR file to launch or import."
+                    )
+                }
             }
 
             if (bytes.size < 2 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
@@ -137,13 +168,20 @@ class EmulatorRepository(
 
             val parsed = JarPackageParser.parseJarBytes(
                 jarBytes = bytes,
-                jadAttributes = pairedJadAttributes,
+                jadAttributes = mergedJadAttrs,
                 fallbackName = fileName.substringBeforeLast('.')
             )
             val id = "local_${UUID.randomUUID().toString().take(8)}"
             val jarDir = File(context.filesDir, "jars").apply { mkdirs() }
             val jarFile = File(jarDir, "$id.jar")
             jarFile.writeBytes(bytes)
+
+            var jadPath: String? = null
+            if (savedJadText != null) {
+                val jadFile = File(jarDir, "$id.jad")
+                jadFile.writeText(savedJadText)
+                jadPath = jadFile.absolutePath
+            }
 
             var coverPath: String? = null
             if (parsed.iconBytes != null) {
@@ -167,7 +205,7 @@ class EmulatorRepository(
                 isBuiltIn = false,
                 assetPath = null,
                 localJarPath = jarFile.absolutePath,
-                localJadPath = null,
+                localJadPath = jadPath,
                 coverImagePath = coverPath,
                 accentColorHex = 0xFF9D4EDD,
                 midpProfile = parsed.manifest.profile,
@@ -178,6 +216,19 @@ class EmulatorRepository(
             ImportResult.Success(game, alreadyExists = false)
         }.getOrElse { t ->
             ImportResult.Error(t.message ?: "Invalid JAR package")
+        }
+    }
+
+    private fun downloadUrlBounded(url: String, maxBytes: Int): ByteArray {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 15000
+            instanceFollowRedirects = true
+        }
+        return try {
+            conn.inputStream.use { readStreamBounded(it, maxBytes) }
+        } finally {
+            conn.disconnect()
         }
     }
 

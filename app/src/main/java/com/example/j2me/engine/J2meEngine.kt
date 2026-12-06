@@ -43,7 +43,9 @@ sealed interface EmulatorSessionState {
     ) : EmulatorSessionState
     data class Error(
         val message: String,
-        val stage: String = GameSessionPhase.ERROR.name
+        val stage: String = GameSessionPhase.ERROR.name,
+        val failedClassMethod: String = "",
+        val traceback: String = ""
     ) : EmulatorSessionState
 }
 
@@ -125,6 +127,12 @@ class J2meEngine(private val context: Context) {
         }
     }
 
+    private var lastFrameRecordMs = 0L
+    @Volatile var isRecordingFrames: Boolean = false
+        private set
+    private var recordingFrameIndex = 0
+    private var recordingSessionDir: File? = null
+
     private fun transitionToError(
         sessionId: Long,
         gameId: String,
@@ -133,7 +141,9 @@ class J2meEngine(private val context: Context) {
         errorType: String,
         message: String,
         missingApis: List<String> = emptyList(),
-        throwable: Throwable? = null
+        throwable: Throwable? = null,
+        failedClassMethod: String = "",
+        traceback: String = ""
     ) {
         if (activeSessionSeq.get() != sessionId) return
         isStarting.set(false)
@@ -157,7 +167,12 @@ class J2meEngine(private val context: Context) {
                 missingApis = missingApis
             )
         }
-        _sessionState.value = EmulatorSessionState.Error(message, stageName)
+        _sessionState.value = EmulatorSessionState.Error(
+            message = message,
+            stage = stageName,
+            failedClassMethod = failedClassMethod,
+            traceback = traceback
+        )
     }
 
     fun startJar(
@@ -223,28 +238,24 @@ class J2meEngine(private val context: Context) {
                 val targetW = (overrideWidth ?: pkg.manifest.screenWidth).coerceIn(96, 1280)
                 val targetH = (overrideHeight ?: pkg.manifest.screenHeight).coerceIn(96, 1280)
 
-                val blockingApis = pkg.compatibility.unsupportedApis.filter {
-                    it.contains("Mascot", ignoreCase = true) ||
-                        it.contains("Missing MIDlet", ignoreCase = true)
-                }
-                if (blockingApis.isNotEmpty()) {
-                    val errText = "${pkg.compatibility.summaryAr}\n${pkg.compatibility.summaryEn}\n[${blockingApis.joinToString(", ")}]"
-                    transitionToError(
-                        sessionId, gameId, pkg.manifest.name,
-                        currentStage.name, "UnsupportedAPI", errText, blockingApis
+                val compatWarnings = (pkg.compatibility.warnings + pkg.compatibility.unsupportedApis).distinct()
+                if (compatWarnings.isNotEmpty()) {
+                    DiagnosticsLogger.log(
+                        "ENGINE",
+                        "Best-effort launch warnings for ${pkg.manifest.name}: ${compatWarnings.joinToString(", ")}",
+                        DiagnosticLogLevel.WARN
                     )
-                    return@launch
                 }
 
                 currentStage = EmulatorLoadStage.INIT_RUNTIME
                 updateStage(sessionId, currentStage, pkg.manifest.name)
 
-                val mainClass = pkg.manifest.mainClass
+                val mainClass = pkg.manifest.mainClass ?: pkg.classes.keys.firstOrNull()
                 if (mainClass.isNullOrBlank()) {
                     transitionToError(
                         sessionId, gameId, pkg.manifest.name,
                         currentStage.name, "MissingMainClass",
-                        "No MIDlet main class declared in MANIFEST.MF or JAD."
+                        "Archive contains no Java .class bytecode files to execute."
                     )
                     return@launch
                 }
@@ -272,7 +283,7 @@ class J2meEngine(private val context: Context) {
                         currentMidletClass = mainClass,
                         activeProfile = "${config.compatibilityProfile.labelEn} ($resolvedPlatform)",
                         lastError = "",
-                        missingApis = pkg.compatibility.unsupportedApis
+                        missingApis = compatWarnings
                     )
                 }
 
@@ -296,13 +307,21 @@ class J2meEngine(private val context: Context) {
                     vmScope = scope,
                     fpsLimit = config.fpsLimit,
                     onFatalError = { errMsg ->
+                        val (failedMethod, traceback) = vm.getLastCallInfo()
                         val diag = buildDiagnosticError(errMsg, vm.missingSymbols)
                         transitionToError(
-                            sessionId, gameId, pkg.manifest.name,
-                            GameSessionPhase.RUNNING.name, "RuntimeException",
-                            diag, vm.missingSymbols.take(6).toList()
+                            sessionId = sessionId,
+                            gameId = gameId,
+                            gameTitle = pkg.manifest.name,
+                            stageName = GameSessionPhase.RUNNING.name,
+                            errorType = "RuntimeException",
+                            message = diag,
+                            missingApis = vm.missingSymbols.take(6).toList(),
+                            failedClassMethod = failedMethod,
+                            traceback = traceback
                         )
-                    }
+                    },
+                    initialSpeedMultiplier = config.speedMultiplier
                 )
 
                 currentStage = EmulatorLoadStage.LOADING_RESOURCES
@@ -319,6 +338,7 @@ class J2meEngine(private val context: Context) {
                     onFrameReady = { bmp ->
                         if (activeSessionSeq.get() != sessionId || bmp.isRecycled) return@MidpRuntime
                         _frameBitmap.value = bmp
+                        maybeCaptureRecordingFrame(bmp)
                         val fps = recordRealFrameAndComputeFps()
                         val st = _sessionState.value
                         if (st is EmulatorSessionState.Running) {
@@ -636,6 +656,63 @@ class J2meEngine(private val context: Context) {
     fun hasSaveState(slot: Int = 1): Boolean {
         if (currentGameId.isBlank()) return false
         return File(context.filesDir, "savestates/${currentGameId}_slot$slot.j2s").exists()
+    }
+
+    fun setSpeedMultiplier(multiplier: Float) {
+        val clamped = multiplier.coerceIn(0.25f, 4.0f)
+        currentConfig = currentConfig.copy(speedMultiplier = clamped)
+        interpreter?.speedMultiplier = clamped
+        DiagnosticsLogger.log("ENGINE", "Emulation speed set to ${clamped}x")
+    }
+
+    fun captureSingleScreenshot(): File? {
+        val bmp = _frameBitmap.value ?: return null
+        if (bmp.isRecycled) return null
+        return runCatching {
+            val dir = File(context.filesDir, "screenshots").apply { mkdirs() }
+            val safeId = currentGameId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "game" }
+            val file = File(dir, "${safeId}_${System.currentTimeMillis()}.png")
+            file.outputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            DiagnosticsLogger.log("CAPTURE", "Saved screenshot: ${file.name}")
+            file
+        }.getOrNull()
+    }
+
+    fun startFrameRecording(): File {
+        val safeId = currentGameId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "session" }
+        val dir = File(context.filesDir, "recordings/${safeId}_${System.currentTimeMillis()}").apply { mkdirs() }
+        recordingSessionDir = dir
+        recordingFrameIndex = 0
+        lastFrameRecordMs = 0L
+        isRecordingFrames = true
+        DiagnosticsLogger.log("CAPTURE", "Started frame recording -> ${dir.name}")
+        return dir
+    }
+
+    fun stopFrameRecording(): File? {
+        isRecordingFrames = false
+        val dir = recordingSessionDir
+        DiagnosticsLogger.log("CAPTURE", "Stopped frame recording (${recordingFrameIndex} frames)")
+        return dir
+    }
+
+    private fun maybeCaptureRecordingFrame(bmp: Bitmap) {
+        if (!isRecordingFrames || bmp.isRecycled) return
+        val dir = recordingSessionDir ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastFrameRecordMs < 100L) return // cap burst capture ~10 FPS to protect storage
+        if (recordingFrameIndex >= 300) {
+            isRecordingFrames = false
+            return
+        }
+        lastFrameRecordMs = now
+        val idx = ++recordingFrameIndex
+        runCatching {
+            val out = File(dir, "frame_${idx.toString().padStart(4, '0')}.png")
+            out.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 85, it) }
+        }
     }
 
     private fun triggerVibration(durationMs: Int) {

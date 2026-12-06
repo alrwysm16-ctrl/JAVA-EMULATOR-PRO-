@@ -17,7 +17,9 @@ data class J2meManifestInfo(
     val screenWidth: Int,
     val screenHeight: Int,
     val description: String,
-    val rawAttributes: Map<String, String>
+    val rawAttributes: Map<String, String>,
+    val jadUrl: String? = null,
+    val dataSizeBytes: Long = 0L
 )
 
 enum class CompatibilityStatus(val ar: String, val en: String) {
@@ -45,7 +47,9 @@ data class JarCompatibilityReport(
     val detectedApis: List<String>,
     val summaryAr: String,
     val summaryEn: String,
-    val testedRuntimeVerified: Boolean = false
+    val testedRuntimeVerified: Boolean = false,
+    val warnings: List<String> = emptyList(),
+    val usesMascot3d: Boolean = false
 )
 
 data class ParsedJarPackage(
@@ -69,9 +73,13 @@ object JarPackageParser {
         var currentKey: String? = null
         val currentVal = StringBuilder()
 
-        val lines = jadContent.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        val cleaned = jadContent
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+        val lines = cleaned.split("\n")
         for (line in lines) {
-            if (line.startsWith(" ") && currentKey != null) {
+            if ((line.startsWith(" ") || line.startsWith("\t")) && currentKey != null) {
                 currentVal.append(line.substring(1))
             } else {
                 if (currentKey != null) {
@@ -94,10 +102,40 @@ object JarPackageParser {
         return result
     }
 
+    private fun decodeManifestBytes(data: ByteArray): String {
+        val cleanBytes = if (data.size >= 3 &&
+            data[0] == 0xEF.toByte() &&
+            data[1] == 0xBB.toByte() &&
+            data[2] == 0xBF.toByte()
+        ) {
+            data.copyOfRange(3, data.size)
+        } else {
+            data
+        }
+        val utf8 = cleanBytes.toString(Charsets.UTF_8)
+        return if ('\uFFFD' in utf8) {
+            String(cleanBytes, Charsets.ISO_8859_1)
+        } else {
+            utf8
+        }
+    }
+
+    private fun findAttrIgnoreCase(attrs: Map<String, String>, key: String): String? {
+        attrs[key]?.let { return it }
+        return attrs.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+    }
+
     fun parseJarBytes(
         jarBytes: ByteArray,
         jadAttributes: Map<String, String> = emptyMap(),
         fallbackName: String = "Java Game"
+    ): ParsedJarPackage = parseJarBytesInternal(jarBytes, jadAttributes, fallbackName, wrapDepth = 0)
+
+    private fun parseJarBytesInternal(
+        jarBytes: ByteArray,
+        jadAttributes: Map<String, String>,
+        fallbackName: String,
+        wrapDepth: Int
     ): ParsedJarPackage {
         require(jarBytes.size >= 4) { "Invalid JAR file: empty or too small" }
 
@@ -114,6 +152,8 @@ object JarPackageParser {
         val classes = linkedMapOf<String, ByteArray>()
         val resources = linkedMapOf<String, ByteArray>()
         var manifestText: String? = null
+        var innerJarBytes: ByteArray? = null
+        var innerJadAttrs: Map<String, String> = emptyMap()
         var totalUnpacked = 0L
 
         ZipInputStream(effectiveStream).use { zis ->
@@ -131,9 +171,9 @@ object JarPackageParser {
 
                     when {
                         normalized.equals("META-INF/MANIFEST.MF", ignoreCase = true) -> {
-                            manifestText = data.toString(Charsets.UTF_8)
+                            manifestText = decodeManifestBytes(data)
                         }
-                        normalized.endsWith(".class") -> {
+                        normalized.endsWith(".class", ignoreCase = true) -> {
                             // Verify Java class magic 0xCAFEBABE
                             if (data.size >= 4 &&
                                 data[0] == 0xCA.toByte() &&
@@ -141,11 +181,17 @@ object JarPackageParser {
                                 data[2] == 0xBA.toByte() &&
                                 data[3] == 0xBE.toByte()
                             ) {
-                                val internalName = normalized.removeSuffix(".class")
+                                val dotIdx = normalized.lastIndexOf('.')
+                                val internalName = if (dotIdx > 0) normalized.substring(0, dotIdx) else normalized
                                 classes[internalName] = data
                             }
                         }
                         else -> {
+                            if (innerJarBytes == null && normalized.endsWith(".jar", ignoreCase = true)) {
+                                innerJarBytes = data
+                            } else if (innerJadAttrs.isEmpty() && normalized.endsWith(".jad", ignoreCase = true)) {
+                                innerJadAttrs = parseJadText(decodeManifestBytes(data))
+                            }
                             resources["/$normalized"] = data
                             resources[normalized] = data
                         }
@@ -156,6 +202,14 @@ object JarPackageParser {
             }
         }
 
+        // Unwrap ZIP archives that contain an inner .jar bundle
+        if (classes.isEmpty() && innerJarBytes != null && wrapDepth < 2) {
+            val combinedJad = linkedMapOf<String, String>()
+            combinedJad.putAll(innerJadAttrs)
+            combinedJad.putAll(jadAttributes)
+            return parseJarBytesInternal(innerJarBytes!!, combinedJad, fallbackName, wrapDepth + 1)
+        }
+
         require(classes.isNotEmpty()) { "JAR does not contain any valid Java .class bytecode files" }
 
         val mergedAttrs = linkedMapOf<String, String>()
@@ -164,27 +218,42 @@ object JarPackageParser {
         }
         mergedAttrs.putAll(jadAttributes)
 
-        val midlet1Raw = mergedAttrs["MIDlet-1"] ?: ""
-        val midlet1Parts = midlet1Raw.split(",").map { it.trim() }
-        val midlet1Name = midlet1Parts.getOrNull(0)?.takeIf { it.isNotEmpty() }
-        val midlet1Icon = midlet1Parts.getOrNull(1)?.takeIf { it.isNotEmpty() }
-        val midlet1Class = midlet1Parts.getOrNull(2)?.takeIf { it.isNotEmpty() }?.replace('.', '/')
+        val midletCandidates = mutableListOf<Triple<String?, String?, String?>>()
+        for (i in 1..8) {
+            val raw = findAttrIgnoreCase(mergedAttrs, "MIDlet-$i") ?: continue
+            val parts = raw.split(",").map { it.trim() }
+            midletCandidates.add(
+                Triple(
+                    parts.getOrNull(0)?.takeIf { it.isNotEmpty() },
+                    parts.getOrNull(1)?.takeIf { it.isNotEmpty() },
+                    parts.getOrNull(2)?.takeIf { it.isNotEmpty() }?.replace('.', '/')
+                )
+            )
+        }
+        val firstMidlet = midletCandidates.firstOrNull()
 
-        val resolvedName = mergedAttrs["MIDlet-Name"]?.takeIf { it.isNotBlank() }
-            ?: midlet1Name
+        val resolvedName = findAttrIgnoreCase(mergedAttrs, "MIDlet-Name")?.takeIf { it.isNotBlank() }
+            ?: firstMidlet?.first
             ?: fallbackName
-        val resolvedVersion = mergedAttrs["MIDlet-Version"]?.takeIf { it.isNotBlank() } ?: "1.0"
-        val resolvedVendor = mergedAttrs["MIDlet-Vendor"]?.takeIf { it.isNotBlank() } ?: "Homebrew / J2ME"
-        val resolvedProfile = mergedAttrs["MicroEdition-Profile"]?.takeIf { it.isNotBlank() } ?: "MIDP-2.0"
-        val resolvedConfig = mergedAttrs["MicroEdition-Configuration"]?.takeIf { it.isNotBlank() } ?: "CLDC-1.1"
-        val resolvedIcon = mergedAttrs["MIDlet-Icon"]?.takeIf { it.isNotBlank() } ?: midlet1Icon
-        val resolvedMainClass = resolveMainClass(midlet1Class, mergedAttrs["Main-Class"]?.replace('.', '/'), classes)
+        val resolvedVersion = findAttrIgnoreCase(mergedAttrs, "MIDlet-Version")?.takeIf { it.isNotBlank() } ?: "1.0"
+        val resolvedVendor = findAttrIgnoreCase(mergedAttrs, "MIDlet-Vendor")?.takeIf { it.isNotBlank() } ?: "Homebrew / J2ME"
+        val resolvedProfile = findAttrIgnoreCase(mergedAttrs, "MicroEdition-Profile")?.takeIf { it.isNotBlank() } ?: "MIDP-2.0"
+        val resolvedConfig = findAttrIgnoreCase(mergedAttrs, "MicroEdition-Configuration")?.takeIf { it.isNotBlank() } ?: "CLDC-1.1"
+        val resolvedIcon = findAttrIgnoreCase(mergedAttrs, "MIDlet-Icon")?.takeIf { it.isNotBlank() } ?: firstMidlet?.second
+        val resolvedMainClass = resolveMainClass(
+            midletClasses = midletCandidates.mapNotNull { it.third },
+            manifestMain = findAttrIgnoreCase(mergedAttrs, "Main-Class")?.replace('.', '/'),
+            classes = classes
+        )
 
         val (screenW, screenH) = detectScreenResolution(mergedAttrs)
         val iconData = resolvedIcon?.let { path ->
             val cleaned = path.trim()
             resources[cleaned] ?: resources["/${cleaned.trimStart('/')}"] ?: resources[cleaned.trimStart('/')]
         }
+
+        val jadUrl = findAttrIgnoreCase(mergedAttrs, "MIDlet-Jar-URL")?.takeIf { it.isNotBlank() }
+        val dataSizeBytes = findAttrIgnoreCase(mergedAttrs, "MIDlet-Data-Size")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
 
         val manifestInfo = J2meManifestInfo(
             name = resolvedName,
@@ -196,8 +265,10 @@ object JarPackageParser {
             configuration = resolvedConfig,
             screenWidth = screenW,
             screenHeight = screenH,
-            description = mergedAttrs["MIDlet-Description"] ?: "",
-            rawAttributes = mergedAttrs
+            description = findAttrIgnoreCase(mergedAttrs, "MIDlet-Description") ?: "",
+            rawAttributes = mergedAttrs,
+            jadUrl = jadUrl,
+            dataSizeBytes = dataSizeBytes
         )
 
         val compat = analyzeCompatibility(
@@ -220,18 +291,50 @@ object JarPackageParser {
     }
 
     private fun resolveMainClass(
-        midlet1Class: String?,
+        midletClasses: List<String>,
         manifestMain: String?,
         classes: Map<String, ByteArray>
     ): String? {
-        if (midlet1Class != null && classes.containsKey(midlet1Class)) return midlet1Class
-        if (manifestMain != null && classes.containsKey(manifestMain)) return manifestMain
-        // Fallback: search any class whose superClass is MIDlet
-        for ((name, bytes) in classes) {
-            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
-            if (cf.superClass == "javax/microedition/midlet/MIDlet") return name
+        for (candidate in midletClasses) {
+            if (classes.containsKey(candidate)) return candidate
         }
-        return midlet1Class ?: manifestMain ?: classes.keys.firstOrNull()
+        if (manifestMain != null && classes.containsKey(manifestMain)) return manifestMain
+
+        // Parse class headers once to support multi-hop MIDlet subclass discovery
+        val parsedClasses = LinkedHashMap<String, ClassFile>(classes.size)
+        for ((name, bytes) in classes) {
+            runCatching { ClassFile.parse(bytes) }.getOrNull()?.let { parsedClasses[name] = it }
+        }
+
+        fun inheritsFrom(startName: String, targetSuper: String): Boolean {
+            var cur: String? = startName
+            var hops = 0
+            while (cur != null && hops++ < 16) {
+                val cf = parsedClasses[cur] ?: return false
+                val sup = cf.superClass ?: return false
+                if (sup == targetSuper) return true
+                cur = sup
+            }
+            return false
+        }
+
+        for (name in parsedClasses.keys) {
+            if (inheritsFrom(name, "javax/microedition/midlet/MIDlet")) return name
+        }
+        // Fallback: any class declaring startApp()V
+        for ((name, cf) in parsedClasses) {
+            if (cf.findMethod("startApp", "()V") != null) return name
+        }
+        // Fallback: any Canvas / FullCanvas subclass
+        for (name in parsedClasses.keys) {
+            if (inheritsFrom(name, "javax/microedition/lcdui/Canvas") ||
+                inheritsFrom(name, "javax/microedition/lcdui/game/GameCanvas") ||
+                inheritsFrom(name, "com/nokia/mid/ui/FullCanvas")
+            ) {
+                return name
+            }
+        }
+        return midletClasses.firstOrNull() ?: manifestMain ?: classes.keys.firstOrNull()
     }
 
     fun analyzeCompatibility(
@@ -241,15 +344,16 @@ object JarPackageParser {
         cldcConfig: String = "CLDC-1.1"
     ): JarCompatibilityReport {
         val detected = linkedSetOf<String>()
-        val unsupported = linkedSetOf<String>()
+        val warnings = linkedSetOf<String>()
         var usesM3g = false
+        var usesMascot = false
         var usesAudio = false
         var usesGameCanvas = false
         var usesRms = false
         var usesNetworking = false
 
         if (mainClass == null || !classes.containsKey(mainClass)) {
-            unsupported.add("Missing MIDlet main class (${mainClass ?: "unspecified"})")
+            warnings.add("MIDlet main class fallback (${mainClass ?: "auto-scan"})")
         }
 
         for ((_, bytes) in classes) {
@@ -259,6 +363,10 @@ object JarPackageParser {
                     ref.startsWith("javax/microedition/m3g/") -> {
                         detected.add("JSR-184 Mobile 3D Graphics (M3G)")
                         usesM3g = true
+                    }
+                    ref.startsWith("com/mascotcapsule/") -> {
+                        detected.add("Mascot Capsule 3D v3 (com.mascotcapsule)")
+                        usesMascot = true
                     }
                     ref.startsWith("javax/microedition/lcdui/game/") -> {
                         detected.add("MIDP 2.0 Game API")
@@ -282,55 +390,75 @@ object JarPackageParser {
                     ref.startsWith("com/nokia/mid/") -> {
                         detected.add("Nokia UI API")
                     }
+                    ref.startsWith("com/samsung/util/") -> {
+                        detected.add("Samsung Utility API")
+                        usesAudio = true
+                    }
+                    ref.startsWith("com/siemens/mp/") -> {
+                        detected.add("Siemens Game/UI API")
+                    }
+                    ref.startsWith("com/motorola/") -> {
+                        detected.add("Motorola Extension API")
+                    }
+                    ref.startsWith("com/sonyericsson/") -> {
+                        detected.add("Sony Ericsson API")
+                    }
                     ref.startsWith("javax/microedition/io/") -> {
-                        detected.add("GCF Networking (Offline Stub)")
+                        detected.add("GCF Networking (HTTP/Stub)")
                         usesNetworking = true
                     }
-                    ref.startsWith("com/mascotcapsule/") -> {
-                        unsupported.add("Mascot Capsule 3D Engine (com.mascotcapsule)")
-                    }
                     ref.startsWith("javax/bluetooth/") -> {
-                        unsupported.add("JSR-82 Bluetooth API (javax.bluetooth)")
+                        warnings.add("JSR-82 Bluetooth API (stub fallback)")
                     }
                     ref.startsWith("javax/microedition/location/") -> {
-                        unsupported.add("JSR-179 Location API (javax.microedition.location)")
+                        warnings.add("JSR-179 Location API (stub fallback)")
                     }
                     ref.startsWith("javax/microedition/pim/") -> {
-                        unsupported.add("JSR-75 PIM/Contacts API (javax.microedition.pim)")
+                        warnings.add("JSR-75 PIM/Contacts API (stub fallback)")
                     }
                     ref.startsWith("javax/microedition/m2g/") -> {
-                        unsupported.add("JSR-226 Scalable 2D Vector Graphics (javax.microedition.m2g)")
+                        warnings.add("JSR-226 SVG 2D Vector Graphics (stub fallback)")
                     }
                 }
             }
         }
 
-        val status = when {
-            unsupported.isNotEmpty() -> CompatibilityStatus.UNSUPPORTED
-            usesNetworking -> CompatibilityStatus.PARTIAL
-            else -> CompatibilityStatus.FULL
+        // Best-effort execution policy: NEVER block any valid JAR upfront
+        val status = if (warnings.isNotEmpty() || usesNetworking) {
+            CompatibilityStatus.PARTIAL
+        } else {
+            CompatibilityStatus.FULL
         }
-        val ok = unsupported.isEmpty()
-        val modeLabelAr = if (usesM3g) "ثنائي وثلاثي الأبعاد (M3G + OpenGL ES 2.0)" else "ثنائي الأبعاد"
-        val modeLabelEn = if (usesM3g) "2D & 3D M3G (OpenGL ES 2.0)" else "2D"
+        val modeLabelAr = when {
+            usesM3g && usesMascot -> "ثلاثي الأبعاد (M3G + Mascot Capsule 3D)"
+            usesM3g -> "ثنائي وثلاثي الأبعاد (M3G + OpenGL ES 2.0)"
+            usesMascot -> "ثلاثي الأبعاد (Mascot Capsule v3)"
+            else -> "ثنائي الأبعاد"
+        }
+        val modeLabelEn = when {
+            usesM3g && usesMascot -> "2D & 3D (M3G + Mascot Capsule v3)"
+            usesM3g -> "2D & 3D M3G (OpenGL ES 2.0)"
+            usesMascot -> "3D Mascot Capsule v3"
+            else -> "2D"
+        }
         val summaryAr = when (status) {
             CompatibilityStatus.FULL ->
                 "متوافق بالكامل مع محرك Java ME $modeLabelAr (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
             CompatibilityStatus.PARTIAL ->
-                "متوافق جزئياً ($modeLabelAr): الشبكات تعمل بوضع أوفلاين (${detected.joinToString(", ")})"
+                "تشغيل بأفضل توافق ($modeLabelAr) مع تحذيرات اختيارية: ${(warnings + if (usesNetworking) listOf("GCF الشبكات") else emptyList()).distinct().joinToString("، ")}"
             CompatibilityStatus.UNSUPPORTED ->
-                "تتطلب هذه اللعبة واجهات غير مدعومة في المحرك الحالي: ${unsupported.joinToString("، ")}"
+                "سيتم التشغيل بوضع المحاكاة البديلة: ${warnings.joinToString("، ")}"
         }
         val summaryEn = when (status) {
             CompatibilityStatus.FULL ->
                 "Full compatibility with J2ME $modeLabelEn runtime (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
             CompatibilityStatus.PARTIAL ->
-                "Partial compatibility ($modeLabelEn): networking uses offline IOException fallback (${detected.joinToString(", ")})"
+                "Best-effort compatible ($modeLabelEn) with non-blocking warnings: ${(warnings + if (usesNetworking) listOf("GCF HTTP") else emptyList()).distinct().joinToString(", ")}"
             CompatibilityStatus.UNSUPPORTED ->
-                "This JAR requires APIs not yet supported by the runtime: ${unsupported.joinToString(", ")}"
+                "Best-effort fallback mode: ${warnings.joinToString(", ")}"
         }
         return JarCompatibilityReport(
-            isSupported = ok,
+            isSupported = true,
             status = status,
             midpVersion = midpProfile,
             cldcVersion = cldcConfig,
@@ -342,13 +470,15 @@ object JarPackageParser {
             usesGameCanvas = usesGameCanvas,
             supportsRms = true,
             usesRms = usesRms,
-            supportsNetworking = false,
+            supportsNetworking = true,
             usesNetworking = usesNetworking,
-            unsupportedApis = unsupported.toList(),
+            unsupportedApis = emptyList(),
             detectedApis = detected.toList(),
             summaryAr = summaryAr,
             summaryEn = summaryEn,
-            testedRuntimeVerified = false
+            testedRuntimeVerified = false,
+            warnings = warnings.toList(),
+            usesMascot3d = usesMascot
         )
     }
 

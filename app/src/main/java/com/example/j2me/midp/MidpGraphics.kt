@@ -203,13 +203,17 @@ class MidpGraphics(val bitmap: Bitmap) {
         canvas.drawRect(left, top, left + w, top + h, paint)
     }
 
+    private val reusablePath = Path()
+    private val reusableArcRectF = RectF()
+
     fun fillRoundRect(x: Int, y: Int, w: Int, h: Int, arcW: Int, arcH: Int) {
         if (w <= 0 || h <= 0) return
         hasDrawnAnyContent = true
         paint.style = Paint.Style.FILL
         val left = (x + translateX).toFloat()
         val top = (y + translateY).toFloat()
-        canvas.drawRoundRect(RectF(left, top, left + w, top + h), arcW / 2f, arcH / 2f, paint)
+        reusableArcRectF.set(left, top, left + w, top + h)
+        canvas.drawRoundRect(reusableArcRectF, arcW / 2f, arcH / 2f, paint)
     }
 
     fun drawRoundRect(x: Int, y: Int, w: Int, h: Int, arcW: Int, arcH: Int) {
@@ -218,7 +222,8 @@ class MidpGraphics(val bitmap: Bitmap) {
         paint.style = Paint.Style.STROKE
         val left = (x + translateX).toFloat()
         val top = (y + translateY).toFloat()
-        canvas.drawRoundRect(RectF(left, top, left + w, top + h), arcW / 2f, arcH / 2f, paint)
+        reusableArcRectF.set(left, top, left + w, top + h)
+        canvas.drawRoundRect(reusableArcRectF, arcW / 2f, arcH / 2f, paint)
     }
 
     fun drawLine(x1: Int, y1: Int, x2: Int, y2: Int) {
@@ -239,8 +244,9 @@ class MidpGraphics(val bitmap: Bitmap) {
         paint.style = Paint.Style.STROKE
         val left = (x + translateX).toFloat()
         val top = (y + translateY).toFloat()
+        reusableArcRectF.set(left, top, left + w, top + h)
         canvas.drawArc(
-            RectF(left, top, left + w, top + h),
+            reusableArcRectF,
             -startAngle.toFloat(),
             -arcAngle.toFloat(),
             false,
@@ -254,8 +260,9 @@ class MidpGraphics(val bitmap: Bitmap) {
         paint.style = Paint.Style.FILL
         val left = (x + translateX).toFloat()
         val top = (y + translateY).toFloat()
+        reusableArcRectF.set(left, top, left + w, top + h)
         canvas.drawArc(
-            RectF(left, top, left + w, top + h),
+            reusableArcRectF,
             -startAngle.toFloat(),
             -arcAngle.toFloat(),
             true,
@@ -266,13 +273,12 @@ class MidpGraphics(val bitmap: Bitmap) {
     fun fillTriangle(x1: Int, y1: Int, x2: Int, y2: Int, x3: Int, y3: Int) {
         hasDrawnAnyContent = true
         paint.style = Paint.Style.FILL
-        val path = Path().apply {
-            moveTo((x1 + translateX).toFloat(), (y1 + translateY).toFloat())
-            lineTo((x2 + translateX).toFloat(), (y2 + translateY).toFloat())
-            lineTo((x3 + translateX).toFloat(), (y3 + translateY).toFloat())
-            close()
-        }
-        canvas.drawPath(path, paint)
+        reusablePath.rewind()
+        reusablePath.moveTo((x1 + translateX).toFloat(), (y1 + translateY).toFloat())
+        reusablePath.lineTo((x2 + translateX).toFloat(), (y2 + translateY).toFloat())
+        reusablePath.lineTo((x3 + translateX).toFloat(), (y3 + translateY).toFloat())
+        reusablePath.close()
+        canvas.drawPath(reusablePath, paint)
     }
 
     fun fillPolygon(xPoints: IntArray, xOffset: Int, yPoints: IntArray, yOffset: Int, nPoints: Int, argbColor: Int) {
@@ -282,16 +288,16 @@ class MidpGraphics(val bitmap: Bitmap) {
         val oldStyle = paint.style
         paint.color = argbColor
         paint.style = Paint.Style.FILL
-        val path = Path()
+        reusablePath.rewind()
         for (i in 0 until nPoints) {
             val xi = xPoints.getOrNull(xOffset + i) ?: break
             val yi = yPoints.getOrNull(yOffset + i) ?: break
             val fx = (xi + translateX).toFloat()
             val fy = (yi + translateY).toFloat()
-            if (i == 0) path.moveTo(fx, fy) else path.lineTo(fx, fy)
+            if (i == 0) reusablePath.moveTo(fx, fy) else reusablePath.lineTo(fx, fy)
         }
-        path.close()
-        canvas.drawPath(path, paint)
+        reusablePath.close()
+        canvas.drawPath(reusablePath, paint)
         paint.color = oldColor
         paint.style = oldStyle
     }
@@ -303,16 +309,16 @@ class MidpGraphics(val bitmap: Bitmap) {
         val oldStyle = paint.style
         paint.color = argbColor
         paint.style = Paint.Style.STROKE
-        val path = Path()
+        reusablePath.rewind()
         for (i in 0 until nPoints) {
             val xi = xPoints.getOrNull(xOffset + i) ?: break
             val yi = yPoints.getOrNull(yOffset + i) ?: break
             val fx = (xi + translateX).toFloat()
             val fy = (yi + translateY).toFloat()
-            if (i == 0) path.moveTo(fx, fy) else path.lineTo(fx, fy)
+            if (i == 0) reusablePath.moveTo(fx, fy) else reusablePath.lineTo(fx, fy)
         }
-        path.close()
-        canvas.drawPath(path, paint)
+        reusablePath.close()
+        canvas.drawPath(reusablePath, paint)
         paint.color = oldColor
         paint.style = oldStyle
     }

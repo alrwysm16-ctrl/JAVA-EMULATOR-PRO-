@@ -1,5 +1,7 @@
 package com.example.j2me.vm
 
+import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.midp.MidpRuntime
 import kotlinx.coroutines.CoroutineScope
 import java.io.ByteArrayInputStream
@@ -15,18 +17,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
+/**
+ * Custom J2ME Java Bytecode Interpreter (JVM CLDC 1.1 / MIDP 2.1 + JSR-184 + Mascot Capsule v3).
+ *
+ * Architectural Choice vs `dx`/`d8` + `DexClassLoader`:
+ * - Deterministic execution: Allows cooperative thread pause/resume, speed multipliers (0.5x–4x),
+ *   and live heap/RMS save-state serialization (`exportSaveState`/`importSaveState`) without ART conflicts.
+ * - Zero namespace collision: Commercial J2ME games invoke `javax.microedition.*`, `com.nokia.*`,
+ *   `com.mascotcapsule.*`, and CLDC `java.*` variants that would collide with Android bootclasspath if loaded via DEX.
+ * - Fast startup & minSdk 24 compatibility: Runs directly on `.class` constant pools in milliseconds without bundling
+ *   a ~20 MB `d8` dexer or writing executable `.dex` files (Play Store DCL compliant).
+ */
 class VmInterpreter(
     private val classBytesMap: Map<String, ByteArray>,
     @Suppress("UNUSED_PARAMETER") private val vmScope: CoroutineScope,
     private val fpsLimit: Int = 60,
-    private val onFatalError: (String) -> Unit = {}
+    private val onFatalError: (String) -> Unit = {},
+    initialSpeedMultiplier: Float = 1.0f
 ) {
     val loadedClasses = ConcurrentHashMap<String, ClassFile>()
     lateinit var runtime: MidpRuntime
 
     @Volatile var isPaused: Boolean = false
     @Volatile var isStopped: Boolean = false
-    @Volatile var targetFpsLimit: Int = fpsLimit.coerceIn(15, 60)
+    @Volatile var targetFpsLimit: Int = fpsLimit.coerceIn(15, 120)
+    @Volatile var speedMultiplier: Float = initialSpeedMultiplier.coerceIn(0.25f, 4.0f)
 
     val missingSymbols = ConcurrentHashMap.newKeySet<String>()
 
@@ -42,10 +57,31 @@ class VmInterpreter(
 
     private val staticFieldOwnerCache = ConcurrentHashMap<String, ClassFile>()
     private val instanceFieldOwnerCache = ConcurrentHashMap<String, String>()
+
+    private sealed interface DispatchTarget {
+        data class Bytecode(val cf: ClassFile, val method: MethodInfo) : DispatchTarget
+        data class Native(val owner: String) : DispatchTarget
+    }
+    private val methodDispatchCache = ConcurrentHashMap<String, DispatchTarget>()
+
     private val callDepth = ThreadLocal.withInitial { 0 }
+    private val vmCallStack = ThreadLocal.withInitial { java.util.ArrayDeque<String>(24) }
+    @Volatile private var lastExecutedClassMethod: String = ""
+    @Volatile private var lastTraceback: String = ""
     private val maxCallDepth = 450
 
     var midletInstance: VmObject? = null
+
+    fun getLastCallInfo(): Pair<String, String> = lastExecutedClassMethod to lastTraceback
+
+    private fun captureCallStackSnapshot(currentMethod: String): String {
+        lastExecutedClassMethod = currentMethod
+        val stack = vmCallStack.get() ?: return currentMethod
+        val frames = stack.toList().asReversed().take(12)
+        val joined = frames.joinToString("\n  at ")
+        lastTraceback = if (joined.isBlank()) currentMethod else "  at $joined"
+        return lastTraceback
+    }
 
     fun startEventLoop() {
         threadPool.execute {
@@ -93,7 +129,8 @@ class VmInterpreter(
                     } catch (t: Throwable) {
                         reportVmException(t)
                     }
-                    val frameIntervalMs = (1000L / targetFpsLimit.coerceIn(15, 60)).coerceAtLeast(8L)
+                    val effectiveFps = (targetFpsLimit.coerceIn(15, 120) * speedMultiplier.coerceIn(0.25f, 4.0f))
+                    val frameIntervalMs = (1000f / effectiveFps).toLong().coerceAtLeast(4L)
                     val elapsed = System.currentTimeMillis() - frameStart
                     val remain = frameIntervalMs - elapsed
                     if (remain > 1L) {
@@ -109,19 +146,39 @@ class VmInterpreter(
         }
     }
 
+    private fun isNonFatalLinkageOrApiError(className: String?, message: String): Boolean {
+        val cn = className.orEmpty()
+        return cn.contains("NoClassDefFoundError") ||
+            cn.contains("NoSuchMethodError") ||
+            cn.contains("NoSuchFieldError") ||
+            cn.contains("AbstractMethodError") ||
+            cn.contains("UnsatisfiedLinkError") ||
+            cn.contains("UnsupportedOperationException") ||
+            message.contains("NoClassDefFoundError", ignoreCase = true) ||
+            message.contains("NoSuchMethodError", ignoreCase = true) ||
+            message.contains("Unsupported", ignoreCase = true)
+    }
+
     private fun reportVmException(t: Throwable, isCriticalLoop: Boolean = false) {
+        val thrownObj = (t as? VmThrownException)?.vmThrowable as? VmObject
         val msg = when (t) {
             is VmThrownException -> {
-                val obj = t.vmThrowable as? VmObject
-                val detail = obj?.fields?.get("detailMessage")?.toString()
-                if (detail.isNullOrBlank()) obj?.className ?: "VM Exception" else "${obj.className}: $detail"
+                val detail = thrownObj?.fields?.get("detailMessage")?.toString()
+                if (detail.isNullOrBlank()) thrownObj?.className ?: "VM Exception" else "${thrownObj.className}: $detail"
             }
             else -> t.message ?: t::class.java.simpleName
         }
         missingSymbols.add(msg)
+        if (isNonFatalLinkageOrApiError(thrownObj?.className ?: t::class.java.simpleName, msg)) {
+            DiagnosticsLogger.log("VM", "Non-fatal linkage/API warning at $lastExecutedClassMethod: $msg", DiagnosticLogLevel.WARN)
+            return
+        }
         val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
-        if (isCriticalLoop || !hasDrawn || t is Error) {
+        if (isCriticalLoop || !hasDrawn || (t is Error && t !is LinkageError)) {
+            captureCallStackSnapshot(lastExecutedClassMethod)
             onFatalError(msg)
+        } else {
+            DiagnosticsLogger.log("VM", "Non-fatal runtime warning: $msg", DiagnosticLogLevel.WARN)
         }
     }
 
@@ -180,7 +237,7 @@ class VmInterpreter(
             waitIfPaused()
             return
         }
-        var remaining = ms
+        var remaining = (ms / speedMultiplier.coerceIn(0.25f, 4.0f)).toLong().coerceAtLeast(1L)
         while (remaining > 0L && !isStopped) {
             waitIfPaused()
             val slice = remaining.coerceAtMost(25L)
@@ -367,11 +424,21 @@ class VmInterpreter(
         "java/lang/SecurityException" -> "java/lang/RuntimeException"
         "java/lang/StackOverflowError",
         "java/lang/OutOfMemoryError",
-        "java/lang/NoClassDefFoundError" -> "java/lang/Error"
+        "java/lang/NoClassDefFoundError",
+        "java/lang/NoSuchMethodError",
+        "java/lang/NoSuchFieldError",
+        "java/lang/AbstractMethodError",
+        "java/lang/UnsupportedOperationException" -> "java/lang/Error"
         "java/lang/Exception",
         "java/lang/Error" -> "java/lang/Throwable"
         "java/lang/Throwable" -> "java/lang/Object"
         "javax/microedition/midlet/MIDlet" -> "java/lang/Object"
+        "javax/microedition/io/HttpConnection" -> "javax/microedition/io/StreamConnection"
+        "javax/microedition/io/StreamConnection",
+        "javax/microedition/io/ContentConnection",
+        "javax/microedition/io/InputConnection",
+        "javax/microedition/io/OutputConnection" -> "javax/microedition/io/Connection"
+        "javax/microedition/io/Connection" -> "java/lang/Object"
         "javax/microedition/rms/RecordStoreException",
         "javax/microedition/rms/RecordStoreNotFoundException",
         "javax/microedition/rms/RecordStoreFullException" -> "java/lang/Exception"
@@ -405,14 +472,34 @@ class VmInterpreter(
         "javax/microedition/m3g/Sprite3D" -> "javax/microedition/m3g/Node"
         "javax/microedition/m3g/World" -> "javax/microedition/m3g/Group"
         "javax/microedition/m3g/SkinnedMesh" -> "javax/microedition/m3g/Mesh"
+        // Mascot Capsule v3 hierarchy
+        "com/mascotcapsule/micro3d/v3/Graphics3D",
+        "com/mascotcapsule/micro3d/v3/Figure",
+        "com/mascotcapsule/micro3d/v3/Texture",
+        "com/mascotcapsule/micro3d/v3/ActionTable",
+        "com/mascotcapsule/micro3d/v3/Effect3D",
+        "com/mascotcapsule/micro3d/v3/FigureLayout",
+        "com/mascotcapsule/micro3d/v3/AffineTrans",
+        "com/mascotcapsule/micro3d/v3/Vector3D",
+        "com/mascotcapsule/micro3d/v3/Light",
+        "com/mascotcapsule/micro3d/v3/Util3D" -> "java/lang/Object"
         else -> if (name != "java/lang/Object") "java/lang/Object" else null
     }
 
     fun instantiateAndStartMidlet(mainClass: String): VmObject {
-        loadClass(mainClass) ?: error("Main MIDlet class not found: $mainClass")
-        val instance = newObject(mainClass)
+        var targetMain = mainClass
+        if (loadClass(targetMain) == null) {
+            // Fallback: scan archive for any class implementing startApp()V
+            targetMain = classBytesMap.keys.firstOrNull { cname ->
+                val cf = loadClass(cname)
+                cf?.findMethod("startApp", "()V") != null
+            } ?: classBytesMap.keys.firstOrNull()
+                ?: error("Main MIDlet class not found: $mainClass")
+            DiagnosticsLogger.log("VM", "Main class '$mainClass' missing; resolved fallback '$targetMain'", DiagnosticLogLevel.WARN)
+        }
+        val instance = newObject(targetMain)
         midletInstance = instance
-        invokeSpecial(mainClass, "<init>", "()V", instance, emptyList())
+        invokeSpecial(targetMain, "<init>", "()V", instance, emptyList())
         invokeVirtualIfPresent(instance, "startApp", "()V", emptyList())
         return instance
     }
@@ -496,6 +583,21 @@ class VmInterpreter(
             }
         }
 
+        val cacheKey = "$startClass#$name#$desc"
+        methodDispatchCache[cacheKey]?.let { target ->
+            return when (target) {
+                is DispatchTarget.Bytecode -> invokeResolvedBytecode(target.cf, target.method, receiver, args)
+                is DispatchTarget.Native -> {
+                    val (handled, res) = if (::runtime.isInitialized) {
+                        runtime.invokeNative(target.owner, name, desc, receiver, args)
+                    } else {
+                        false to null
+                    }
+                    if (handled) res else safeDefaultForDescriptor(desc)
+                }
+            }
+        }
+
         var cur: String? = startClass
         var guard = 0
         while (cur != null && guard++ < 32) {
@@ -503,48 +605,87 @@ class VmInterpreter(
             if (cf != null) {
                 val method = cf.findMethod(name, desc)
                 if (method != null && !method.isAbstract) {
-                    return if (method.isNative) {
-                        val (handled, res) = runtime.invokeNative(cur, name, desc, receiver, args)
-                        if (handled) res else null
-                    } else {
-                        val frameArgs = if (method.isStatic) args else buildList(args.size + 1) {
-                            add(receiver)
-                            addAll(args)
-                        }
-                        if (method.isSynchronized) {
-                            val syncLock = if (method.isStatic) cf.clinitLock else (receiver as? VmObject)?.monitorLock
-                            when (syncLock) {
-                                is ReentrantLock -> {
-                                    syncLock.lock()
-                                    try {
-                                        executeMethod(cf, method, frameArgs)
-                                    } finally {
-                                        if (syncLock.isHeldByCurrentThread) syncLock.unlock()
-                                    }
-                                }
-                                null -> executeMethod(cf, method, frameArgs)
-                                else -> synchronized(syncLock) { executeMethod(cf, method, frameArgs) }
-                            }
+                    if (method.isNative) {
+                        val (handled, res) = if (::runtime.isInitialized) {
+                            runtime.invokeNative(cur, name, desc, receiver, args)
                         } else {
-                            executeMethod(cf, method, frameArgs)
+                            false to null
                         }
+                        if (handled) {
+                            methodDispatchCache[cacheKey] = DispatchTarget.Native(cur)
+                            return res
+                        }
+                        return safeDefaultForDescriptor(desc)
+                    } else {
+                        methodDispatchCache[cacheKey] = DispatchTarget.Bytecode(cf, method)
+                        return invokeResolvedBytecode(cf, method, receiver, args)
                     }
                 }
                 cur = cf.superClass
             } else {
-                val (handled, res) = runtime.invokeNative(cur, name, desc, receiver, args)
-                if (handled) return res
+                val (handled, res) = if (::runtime.isInitialized) {
+                    runtime.invokeNative(cur, name, desc, receiver, args)
+                } else {
+                    false to null
+                }
+                if (handled) {
+                    methodDispatchCache[cacheKey] = DispatchTarget.Native(cur)
+                    return res
+                }
                 cur = builtInSuperClass(cur)
             }
         }
         if (!allowMissing) {
-            val (handled, res) = runtime.invokeNative(startClass, name, desc, receiver, args)
-            if (handled) return res
-            if (!startClass.startsWith("java/lang/")) {
-                missingSymbols.add("$startClass.$name$desc")
+            val (handled, res) = if (::runtime.isInitialized) {
+                runtime.invokeNative(startClass, name, desc, receiver, args)
+            } else {
+                false to null
+            }
+            if (handled) {
+                methodDispatchCache[cacheKey] = DispatchTarget.Native(startClass)
+                return res
+            }
+            val sig = "$startClass.$name$desc"
+            if (!startClass.startsWith("java/lang/") && missingSymbols.add(sig)) {
+                DiagnosticsLogger.log("VM", "Missing API call fallback -> safe default: $sig", DiagnosticLogLevel.WARN)
             }
         }
-        return null
+        return safeDefaultForDescriptor(desc)
+    }
+
+    private fun invokeResolvedBytecode(cf: ClassFile, method: MethodInfo, receiver: Any?, args: List<Any?>): Any? {
+        val frameArgs = if (method.isStatic) args else buildList(args.size + 1) {
+            add(receiver)
+            addAll(args)
+        }
+        return if (method.isSynchronized) {
+            val syncLock = if (method.isStatic) cf.clinitLock else (receiver as? VmObject)?.monitorLock
+            when (syncLock) {
+                is ReentrantLock -> {
+                    syncLock.lock()
+                    try {
+                        executeMethod(cf, method, frameArgs)
+                    } finally {
+                        if (syncLock.isHeldByCurrentThread) syncLock.unlock()
+                    }
+                }
+                null -> executeMethod(cf, method, frameArgs)
+                else -> synchronized(syncLock) { executeMethod(cf, method, frameArgs) }
+            }
+        } else {
+            executeMethod(cf, method, frameArgs)
+        }
+    }
+
+    private fun safeDefaultForDescriptor(desc: String): Any? {
+        val ret = DescriptorParser.returnType(desc)
+        return when (ret) {
+            'B', 'C', 'I', 'S', 'Z' -> 0
+            'J' -> 0L
+            'F' -> 0f
+            'D' -> 0.0
+            else -> null
+        }
     }
 
     private fun monitorLockFor(obj: Any?): ReentrantLock? = when (obj) {
@@ -561,6 +702,13 @@ class VmInterpreter(
             throw VmThrownException(VmObject("java/lang/StackOverflowError", hashMapOf("detailMessage" to "${cf.thisClass}.${method.name}")))
         }
         callDepth.set(depth)
+        val methodSig = "${cf.thisClass}.${method.name}${method.descriptor}"
+        lastExecutedClassMethod = methodSig
+        val callStack = vmCallStack.get()
+        if (callStack != null) {
+            if (callStack.size >= 32) callStack.removeFirst()
+            callStack.addLast(methodSig)
+        }
 
         val locals = arrayOfNulls<Any?>(maxOf(method.maxLocals, args.size * 2 + 4))
         var slot = 0
@@ -973,6 +1121,12 @@ class VmInterpreter(
                                 stack[sp++] = res
                             }
                         }
+                        0xBA -> { // invokedynamic safe skip
+                            readU2()
+                            readU2()
+                            missingSymbols.add("invokedynamic in ${cf.thisClass}.${method.name}")
+                            stack[sp++] = null
+                        }
                         0xBB -> {
                             val cname = cf.getClassName(readU2())
                             stack[sp++] = newObject(cname)
@@ -1010,7 +1164,21 @@ class VmInterpreter(
                                 null -> 0
                                 is VmObject -> if (isInstanceOf(obj.className, target)) 1 else 0
                                 is String -> if (target == "java/lang/String" || target == "java/lang/Object" || target == "java/lang/CharSequence") 1 else 0
-                                is VmArray -> if (target == "java/lang/Object" || target.startsWith("[")) 1 else 0
+                                is VmArray -> {
+                                    when {
+                                        target == "java/lang/Object" -> 1
+                                        !target.startsWith("[") -> 0
+                                        else -> {
+                                            val cleanTarget = target.trimStart('[').let {
+                                                if (it.startsWith("L") && it.endsWith(";")) it.substring(1, it.length - 1) else it
+                                            }
+                                            val actualElem = obj.elementType.trimStart('[').let {
+                                                if (it.startsWith("L") && it.endsWith(";")) it.substring(1, it.length - 1) else it
+                                            }
+                                            if (cleanTarget == actualElem || isInstanceOf(actualElem, cleanTarget)) 1 else 0
+                                        }
+                                    }
+                                }
                                 else -> 0
                             }
                             stack[sp++] = result
@@ -1059,12 +1227,18 @@ class VmInterpreter(
                         }
                     }
                 } catch (ex: VmThrownException) {
-                    if (!handleThrowable(opPc, ex.vmThrowable)) throw ex
+                    if (!handleThrowable(opPc, ex.vmThrowable)) {
+                        captureCallStackSnapshot(methodSig)
+                        throw ex
+                    }
                 }
             }
             return null
         } finally {
             callDepth.set(((callDepth.get() ?: 1) - 1).coerceAtLeast(0))
+            if (callStack != null && callStack.isNotEmpty()) {
+                callStack.removeLast()
+            }
             acquiredLocks?.forEach { lock ->
                 while (lock.isHeldByCurrentThread) {
                     lock.unlock()

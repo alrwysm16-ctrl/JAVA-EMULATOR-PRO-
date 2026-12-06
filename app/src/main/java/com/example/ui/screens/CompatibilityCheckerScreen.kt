@@ -40,9 +40,8 @@ data class GameCompatibilityReportItem(
 private enum class CompatFilter(val ar: String, val en: String) {
     ALL("الكل", "All"),
     FULL("متوافق بالكامل", "Full"),
-    PARTIAL("متوافق جزئياً", "Partial"),
-    UNSUPPORTED("واجهات غير مدعومة", "Unsupported APIs"),
-    M3G("ألعاب ثلاثية الأبعاد M3G", "3D M3G")
+    PARTIAL("مع تحذيرات", "With Warnings"),
+    M3G("ثلاثي الأبعاد 3D", "3D (M3G / Mascot)")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,16 +59,19 @@ fun CompatibilityCheckerScreen(
     val ar = strings.isArabic
     var filter by remember { mutableStateOf(CompatFilter.ALL) }
 
-    val unsupportedList = remember(reports) {
-        reports.filter { it.report.status == CompatibilityStatus.UNSUPPORTED || it.report.unsupportedApis.isNotEmpty() }
+    val warningList = remember(reports) {
+        reports.filter {
+            it.report.status == CompatibilityStatus.PARTIAL ||
+                it.report.warnings.isNotEmpty() ||
+                it.report.unsupportedApis.isNotEmpty()
+        }
     }
     val displayed = remember(reports, filter) {
         when (filter) {
             CompatFilter.ALL -> reports
-            CompatFilter.FULL -> reports.filter { it.report.status == CompatibilityStatus.FULL }
-            CompatFilter.PARTIAL -> reports.filter { it.report.status == CompatibilityStatus.PARTIAL }
-            CompatFilter.UNSUPPORTED -> unsupportedList
-            CompatFilter.M3G -> reports.filter { it.report.usesM3g }
+            CompatFilter.FULL -> reports.filter { it.report.status == CompatibilityStatus.FULL && it.report.warnings.isEmpty() }
+            CompatFilter.PARTIAL -> warningList
+            CompatFilter.M3G -> reports.filter { it.report.usesM3g || it.report.usesMascot3d }
         }
     }
 
@@ -119,32 +121,32 @@ fun CompatibilityCheckerScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = if (ar)
-                            "يدعم المحاكي تشغيل تطبيقات MIDP 1.0/2.0 و CLDC 1.0/1.1 مع معالج رسومات ثلاثية الأبعاد JSR-184 (M3G) عبر OpenGL ES 2.0، بالإضافة إلى GameCanvas والصوت MMAPI وتخزين RMS."
+                            "يدعم المحاكي تشغيل تطبيقات MIDP 1.0/2.1 و CLDC 1.0/1.1 مع معالج رسومات ثلاثية الأبعاد JSR-184 (M3G) و Mascot Capsule v3، بالإضافة إلى GameCanvas والصوت MMAPI/Tone وتخزين RMS. أي واجهة اختيارية يتم التعامل معها كتحذير فقط ولا تمنع تشغيل اللعبة."
                         else
-                            "Supports MIDP 1.0/2.0, CLDC 1.0/1.1, hardware-accelerated JSR-184 M3G 3D (OpenGL ES 2.0), GameCanvas, MMAPI Audio, and RMS storage.",
+                            "Supports MIDP 1.0/2.1, CLDC 1.0/1.1, JSR-184 M3G 3D, Mascot Capsule v3 3D, GameCanvas, MMAPI Audio/Tone, Vendor extensions (Nokia/SE/Samsung/Siemens/Motorola), and RMS storage. Optional APIs emit warnings without blocking playback.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        AssistBadge("MIDP 1.0 / 2.0", NeonEmerald)
+                        AssistBadge("MIDP 1.0 / 2.1", NeonEmerald)
                         AssistBadge("CLDC 1.0 / 1.1", NeonEmerald)
                         AssistBadge("JSR-184 M3G 3D", CyberCyan)
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        AssistBadge("Audio / MMAPI", NeonEmerald)
-                        AssistBadge("GameCanvas", NeonEmerald)
-                        AssistBadge("RMS", NeonEmerald)
+                        AssistBadge("Mascot Capsule v3", CyberCyan)
+                        AssistBadge("MMAPI / Tone", NeonEmerald)
+                        AssistBadge("RMS / GameCanvas", NeonEmerald)
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         AssistBadge(
-                            if (ar) "الشبكات: أوفلاين (Fallback)" else "Network: Offline Fallback",
+                            if (ar) "الشبكات: اختيارية (حسب اللعبة)" else "HTTP: Per-Game Toggle",
                             RetroGold
                         )
                         AssistBadge(
-                            if (ar) "غير مدعوم: Mascot3D / Bluetooth" else "Unsupported: Mascot3D / BT",
-                            CoralAlert
+                            if (ar) "تحذيرات: BT / Location (Best-Effort)" else "Stubs: BT / Location (Safe)",
+                            RetroGold
                         )
                     }
                     Spacer(Modifier.height(10.dp))
@@ -173,36 +175,36 @@ fun CompatibilityCheckerScreen(
                 }
             }
 
-            // Dedicated Summary for Games Requiring Unsupported APIs
+            // Dedicated Summary for Games With Compatibility Warnings (Never Blocked)
             item {
                 NeonCard(
-                    accentColor = if (unsupportedList.isEmpty()) NeonEmerald else CoralAlert,
+                    accentColor = if (warningList.isEmpty()) NeonEmerald else RetroGold,
                     modifier = Modifier.testTag("compat_unsupported_summary_card")
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (unsupportedList.isEmpty()) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                            imageVector = if (warningList.isEmpty()) Icons.Filled.CheckCircle else Icons.Filled.Info,
                             contentDescription = null,
-                            tint = if (unsupportedList.isEmpty()) NeonEmerald else CoralAlert
+                            tint = if (warningList.isEmpty()) NeonEmerald else RetroGold
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = if (ar)
-                                "الألعاب التي تتطلب واجهات غير مدعومة (${unsupportedList.size})"
+                                "الألعاب ذات التحذيرات الاختيارية (${warningList.size})"
                             else
-                                "Games Requiring Unsupported APIs (${unsupportedList.size})",
+                                "Games With Optional API Warnings (${warningList.size})",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = if (unsupportedList.isEmpty()) {
-                            if (ar) "جميع الألعاب المفحوصة حالياً في مكتبتك متوافقة مع واجهات المحرك (لا تتطلب Mascot Capsule أو Bluetooth أو Location)."
-                            else "None of the currently scanned games in your library require unsupported APIs (Mascot Capsule, Bluetooth, Location, PIM, or SVG M2G)."
+                        text = if (warningList.isEmpty()) {
+                            if (ar) "جميع الألعاب المفحوصة حالياً متوافقة وجاهزة للتشغيل الفوري بدون أي تحذيرات."
+                            else "All scanned games in your library are fully compatible and ready to run with zero warnings."
                         } else {
-                            if (ar) "الألعاب التالية تحتاج إلى واجهات غير متوفرة حالياً وقد لا تعمل بشكل كامل:"
-                            else "The following games reference APIs not yet implemented in the runtime:"
+                            if (ar) "الألعاب التالية تتضمن واجهات اختيارية (مثل Bluetooth أو Location) وتعمل بوضع Best-Effort دون منع التشغيل:"
+                            else "The following games reference optional JSRs (e.g. Bluetooth, Location, M2G) and launch in best-effort mode:"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -328,14 +330,20 @@ private fun CompatibilityReportCard(
             )
         }
 
-        if (report.unsupportedApis.isNotEmpty()) {
+        if (report.warnings.isNotEmpty() || report.unsupportedApis.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
+            val combinedWarnings = (report.warnings + report.unsupportedApis).distinct()
             Text(
-                text = (if (ar) "واجهات غير مدعومة: " else "Unsupported APIs: ") + report.unsupportedApis.joinToString(", "),
+                text = (if (ar) "تحذيرات (لا تمنع التشغيل): " else "Warnings (non-blocking): ") + combinedWarnings.joinToString(", "),
                 style = MaterialTheme.typography.bodySmall,
-                color = CoralAlert,
+                color = RetroGold,
                 fontWeight = FontWeight.SemiBold
             )
+        }
+
+        if (report.usesMascot3d) {
+            Spacer(Modifier.height(4.dp))
+            AssistBadge(if (ar) "Mascot Capsule 3D: مدعوم" else "Mascot Capsule v3: Supported", CyberCyan)
         }
 
         Spacer(Modifier.height(6.dp))
@@ -351,7 +359,7 @@ private fun CompatibilityReportCard(
             color = if (report.testedRuntimeVerified) NeonEmerald else RetroGold
         )
 
-        if (onPlay != null && report.isSupported) {
+        if (onPlay != null) {
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onPlay,

@@ -1,5 +1,7 @@
 package com.example.j2me.m3g
 
+import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.midp.MidpGraphics
 import com.example.j2me.midp.MidpImage
 import com.example.j2me.vm.VmArray
@@ -154,6 +156,22 @@ class M3gNativeBridge(
     private inline fun <reified T> unwrap(v: Any?): T? = (v as? VmObject)?.nativeObj as? T
 
     fun invokeNative(
+        owner: String,
+        name: String,
+        desc: String,
+        receiver: Any?,
+        args: List<Any?>
+    ): Pair<Boolean, Any?> {
+        return runCatching {
+            invokeNativeChecked(owner, name, desc, receiver, args)
+        }.getOrElse { err ->
+            if (err is VmThrownException) throw err
+            DiagnosticsLogger.log("M3G", "Non-fatal 3D fallback in $owner.$name: ${err.message}", DiagnosticLogLevel.WARN)
+            true to null
+        }
+    }
+
+    private fun invokeNativeChecked(
         owner: String,
         name: String,
         desc: String,

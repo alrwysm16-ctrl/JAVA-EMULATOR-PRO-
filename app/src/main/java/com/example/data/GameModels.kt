@@ -140,3 +140,64 @@ data class GamepadMapping(
     val vibrationEnabled: Boolean = true,
     val analogDeadzone: Float = 0.25f
 )
+
+@Entity(tableName = "game_profiles")
+data class GameProfileEntity(
+    @PrimaryKey val gameId: String,
+    val compatibilityProfileKey: String = "auto",
+    val width: Int = 240,
+    val height: Int = 320,
+    val scalingMode: String = "keep_aspect",
+    val fpsLimit: Int = 60,
+    val speedMultiplier: Float = 1.0f,
+    val graphicsQualityKey: String = "high",
+    val enable3d: Boolean = true,
+    val enableMascot3d: Boolean = true,
+    val soundEnabled: Boolean = true,
+    val virtualMemoryMb: Int = 64,
+    val allowNetworking: Boolean = false,
+    val useKeypadMode: Boolean? = null,
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun toPerGameOverride(): com.example.j2me.engine.PerGameOverride =
+        com.example.j2me.engine.PerGameOverride(
+            gameId = gameId,
+            width = width,
+            height = height,
+            fpsLimit = fpsLimit,
+            compatibilityProfileKey = compatibilityProfileKey,
+            graphicsQualityKey = graphicsQualityKey,
+            virtualMemoryMb = virtualMemoryMb,
+            useKeypadMode = useKeypadMode,
+            speedMultiplier = speedMultiplier,
+            allowNetworking = allowNetworking,
+            enable3d = enable3d,
+            soundEnabled = soundEnabled,
+            scalingMode = scalingMode
+        )
+
+    companion object {
+        fun fromOverride(
+            o: com.example.j2me.engine.PerGameOverride,
+            defaultWidth: Int = 240,
+            defaultHeight: Int = 320
+        ): GameProfileEntity = GameProfileEntity(
+            gameId = o.gameId,
+            compatibilityProfileKey = o.compatibilityProfileKey ?: "auto",
+            width = o.width ?: defaultWidth,
+            height = o.height ?: defaultHeight,
+            scalingMode = o.scalingMode ?: "keep_aspect",
+            fpsLimit = o.fpsLimit ?: 60,
+            speedMultiplier = o.speedMultiplier ?: 1.0f,
+            graphicsQualityKey = o.graphicsQualityKey ?: "high",
+            enable3d = o.enable3d ?: true,
+            enableMascot3d = o.enable3d ?: true,
+            soundEnabled = o.soundEnabled ?: true,
+            virtualMemoryMb = o.virtualMemoryMb ?: 64,
+            allowNetworking = o.allowNetworking ?: false,
+            useKeypadMode = o.useKeypadMode,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+}
+

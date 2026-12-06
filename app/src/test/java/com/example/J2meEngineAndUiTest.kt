@@ -106,35 +106,33 @@ class J2meEngineAndUiTest {
     }
 
     @Test
-    fun compatibilityAnalyzerSupportsM3gAndFlagsMascotCapsule() {
-        // 1) JSR-184 M3G should now be reported as FULL supported
+    fun compatibilityAnalyzerSupportsM3gAndMascotCapsuleWithZeroUpfrontRejection() {
+        // 1) JSR-184 M3G should be reported as FULL supported
         val m3gClassBytes = buildMinimalClassReferencing("com/test/Game3DMidlet", "javax/microedition/m3g/Graphics3D")
         val m3gJar = packageSingleClassJar("3D M3G Test", "com.test.Game3DMidlet", m3gClassBytes)
         val parsedM3g = JarPackageParser.parseJarBytes(m3gJar)
-        assertTrue("JSR-184 M3G JAR should now be supported", parsedM3g.compatibility.isSupported)
+        assertTrue("JSR-184 M3G JAR should be supported", parsedM3g.compatibility.isSupported)
         assertEquals(CompatibilityStatus.FULL, parsedM3g.compatibility.status)
         assertTrue(parsedM3g.compatibility.usesM3g)
         assertTrue(parsedM3g.compatibility.supportsM3g)
         assertFalse(parsedM3g.compatibility.testedRuntimeVerified)
 
-        // 2) Mascot Capsule remains unsupported and fails cleanly in J2meEngine
+        // 2) Mascot Capsule v3 is now supported with zero upfront rejection
         val mascotBytes = buildMinimalClassReferencing("com/test/MascotMidlet", "com/mascotcapsule/micro3d/v3/Graphics3D")
         val mascotJar = packageSingleClassJar("Mascot Test", "com.test.MascotMidlet", mascotBytes)
         val parsedMascot = JarPackageParser.parseJarBytes(mascotJar)
-        assertFalse("Mascot Capsule JAR should be flagged as unsupported", parsedMascot.compatibility.isSupported)
-        assertEquals(CompatibilityStatus.UNSUPPORTED, parsedMascot.compatibility.status)
-        assertTrue(parsedMascot.compatibility.unsupportedApis.any { "mascot" in it.lowercase() })
+        assertTrue("Mascot Capsule JAR should be supported", parsedMascot.compatibility.isSupported)
+        assertTrue("Mascot Capsule should be flagged via usesMascot3d", parsedMascot.compatibility.usesMascot3d)
+        assertTrue("unsupportedApis must stay empty", parsedMascot.compatibility.unsupportedApis.isEmpty())
 
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val engine = J2meEngine(context)
-        engine.startJar("test_mascot", mascotJar)
-        val deadline = System.currentTimeMillis() + 2000L
-        while (System.currentTimeMillis() < deadline && engine.sessionState.value !is EmulatorSessionState.Error) {
-            Thread.sleep(20L)
-        }
-        val state = engine.sessionState.value
-        assertTrue("Expected Error state for unsupported Mascot Capsule JAR, was $state", state is EmulatorSessionState.Error)
-        engine.stop()
+        // 3) Optional JSRs (Bluetooth / Location) emit PARTIAL warning without blocking launch
+        val btBytes = buildMinimalClassReferencing("com/test/BtMidlet", "javax/bluetooth/DiscoveryAgent")
+        val btJar = packageSingleClassJar("BT Optional Test", "com.test.BtMidlet", btBytes)
+        val parsedBt = JarPackageParser.parseJarBytes(btJar)
+        assertTrue("Optional Bluetooth JAR must never be blocked", parsedBt.compatibility.isSupported)
+        assertEquals(CompatibilityStatus.PARTIAL, parsedBt.compatibility.status)
+        assertTrue(parsedBt.compatibility.warnings.any { "Bluetooth" in it })
+        assertTrue(parsedBt.compatibility.unsupportedApis.isEmpty())
     }
 
     @Test
@@ -1225,20 +1223,26 @@ class J2meEngineAndUiTest {
         assertEquals(-7, runtime.resolveBuiltInStaticField("com/nokia/mid/ui/FullCanvas", "KEY_SOFTKEY2"))
         assertEquals(4, runtime.resolveBuiltInStaticField("javax/microedition/lcdui/Command", "OK"))
 
-        // Class.forName on unsupported optional vendor API must throw ClassNotFoundException
-        var threwCnf = false
-        try {
-            runtime.invokeNative(
-                "java/lang/Class",
-                "forName",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                null,
-                listOf("com.mascotcapsule.micro3d.v3.Graphics3D")
-            )
-        } catch (_: VmThrownException) {
-            threwCnf = true
-        }
-        assertTrue("Class.forName must throw ClassNotFoundException for unsupported vendor API", threwCnf)
+        // Class.forName succeeds cleanly for Mascot Capsule v3 and falls back non-fatally for unknown classes
+        val (forNameOk, mascotClsObj) = runtime.invokeNative(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            null,
+            listOf("com.mascotcapsule.micro3d.v3.Graphics3D")
+        )
+        assertTrue(forNameOk)
+        assertTrue(mascotClsObj is VmObject)
+
+        val (unknownOk, unknownClsObj) = runtime.invokeNative(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            null,
+            listOf("com.nonexistent.OptionalFeature")
+        )
+        assertTrue(unknownOk)
+        assertTrue(unknownClsObj is VmObject)
 
         // DirectUtils.createImage(w, h, argb) + DirectGraphics.getPixels
         val (_, imgObj) = runtime.invokeNative(
@@ -1328,5 +1332,181 @@ class J2meEngineAndUiTest {
                     .fetchSemanticsNodes().isNotEmpty()
         }
     }
+
+    @Test
+    fun engineRunsRealMascotCapsule3dBytecodeGameAndSpeedCapture() {
+        val midletBytes = SimpleClassBuilder("com/mascot/MascotMidlet", "javax/microedition/midlet/MIDlet").apply {
+            val cInit = addMethodRef("javax/microedition/midlet/MIDlet", "<init>", "()V")
+            val cGetDisp = addMethodRef("javax/microedition/lcdui/Display", "getDisplay", "(Ljavax/microedition/midlet/MIDlet;)Ljavax/microedition/lcdui/Display;")
+            val cSetCur = addMethodRef("javax/microedition/lcdui/Display", "setCurrent", "(Ljavax/microedition/lcdui/Displayable;)V")
+            val cCanvasCls = addClass("com/mascot/MascotCanvas")
+            val cCanvasInit = addMethodRef("com/mascot/MascotCanvas", "<init>", "()V")
+            val cRender = addMethodRef("com/mascot/MascotCanvas", "drawMascot", "()V")
+
+            addMethod("<init>", "()V") { aload(0); invokespecial(cInit); vreturn() }
+            addMethod("startApp", "()V") {
+                newObj(cCanvasCls); dup(); invokespecial(cCanvasInit); astore(1)
+                aload(0); invokestatic(cGetDisp); aload(1); invokevirtual(cSetCur)
+                aload(1); invokevirtual(cRender)
+                vreturn()
+            }
+            addMethod("pauseApp", "()V") { vreturn() }
+            addMethod("destroyApp", "(Z)V") { vreturn() }
+        }.build()
+
+        val canvasBytes = SimpleClassBuilder("com/mascot/MascotCanvas", "javax/microedition/lcdui/game/GameCanvas").apply {
+            val cSuperInit = addMethodRef("javax/microedition/lcdui/game/GameCanvas", "<init>", "(Z)V")
+            val cGetG = addMethodRef("javax/microedition/lcdui/game/GameCanvas", "getGraphics", "()Ljavax/microedition/lcdui/Graphics;")
+            val cFlush = addMethodRef("javax/microedition/lcdui/game/GameCanvas", "flushGraphics", "()V")
+
+            val clsG3d = addClass("com/mascotcapsule/micro3d/v3/Graphics3D")
+            val mG3dInit = addMethodRef("com/mascotcapsule/micro3d/v3/Graphics3D", "<init>", "()V")
+            val mBind = addMethodRef("com/mascotcapsule/micro3d/v3/Graphics3D", "bind", "(Ljavax/microedition/lcdui/Graphics;)V")
+            val mDrawFig = addMethodRef("com/mascotcapsule/micro3d/v3/Graphics3D", "drawFigure", "(Lcom/mascotcapsule/micro3d/v3/Figure;IILcom/mascotcapsule/micro3d/v3/FigureLayout;Lcom/mascotcapsule/micro3d/v3/Effect3D;)V")
+            val mFlush = addMethodRef("com/mascotcapsule/micro3d/v3/Graphics3D", "flush", "()V")
+            val mRelease = addMethodRef("com/mascotcapsule/micro3d/v3/Graphics3D", "release", "(Ljavax/microedition/lcdui/Graphics;)V")
+
+            val clsFig = addClass("com/mascotcapsule/micro3d/v3/Figure")
+            val mFigInit = addMethodRef("com/mascotcapsule/micro3d/v3/Figure", "<init>", "([B)V")
+            val clsLayout = addClass("com/mascotcapsule/micro3d/v3/FigureLayout")
+            val mLayoutInit = addMethodRef("com/mascotcapsule/micro3d/v3/FigureLayout", "<init>", "()V")
+            val clsEffect = addClass("com/mascotcapsule/micro3d/v3/Effect3D")
+            val mEffectInit = addMethodRef("com/mascotcapsule/micro3d/v3/Effect3D", "<init>", "()V")
+
+            addMethod("<init>", "()V") { aload(0); iconst(0); invokespecial(cSuperInit); vreturn() }
+            addMethod("drawMascot", "()V") {
+                aload(0); invokevirtual(cGetG); astore(1)
+                newObj(clsG3d); dup(); invokespecial(mG3dInit); astore(2)
+                iconst(4); newarrayByte(); astore(3)
+                newObj(clsFig); dup(); aload(3); invokespecial(mFigInit); astore(4)
+                newObj(clsLayout); dup(); invokespecial(mLayoutInit); astore(5)
+                newObj(clsEffect); dup(); invokespecial(mEffectInit); astore(6)
+                aload(2); aload(1); invokevirtual(mBind)
+                aload(2); aload(4); iconst(0); iconst(0); aload(5); aload(6); invokevirtual(mDrawFig)
+                aload(2); invokevirtual(mFlush)
+                aload(2); aload(1); invokevirtual(mRelease)
+                aload(0); invokevirtual(cFlush)
+                vreturn()
+            }
+        }.build()
+
+        val jarOut = ByteArrayOutputStream()
+        ZipOutputStream(jarOut).use { zos ->
+            zos.putNextEntry(ZipEntry("META-INF/MANIFEST.MF"))
+            zos.write("Manifest-Version: 1.0\nMIDlet-Name: Mascot3D Demo\nMIDlet-1: Mascot3D, , com.mascot.MascotMidlet\n".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("com/mascot/MascotMidlet.class"))
+            zos.write(midletBytes)
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("com/mascot/MascotCanvas.class"))
+            zos.write(canvasBytes)
+            zos.closeEntry()
+        }
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = J2meEngine(context)
+        engine.setSpeedMultiplier(2.0f)
+        engine.startJar("test_mascot_3d", jarOut.toByteArray())
+
+        val deadline = System.currentTimeMillis() + 4500L
+        while (System.currentTimeMillis() < deadline && engine.frameBitmap.value == null) {
+            Thread.sleep(40L)
+        }
+        val frame = engine.frameBitmap.value
+        assertNotNull("Expected rendered Mascot Capsule 3D frame", frame)
+        assertTrue("Expected Running state, got ${engine.sessionState.value}", engine.sessionState.value is EmulatorSessionState.Running)
+
+        val shotFile = engine.captureSingleScreenshot()
+        assertNotNull("Expected saved PNG screenshot", shotFile)
+        assertTrue("Screenshot file should exist and be non-empty", shotFile!!.exists() && shotFile.length() > 0L)
+        shotFile.delete()
+
+        val recDir = engine.startFrameRecording()
+        assertTrue(engine.isRecordingFrames)
+        assertEquals(recDir, engine.stopFrameRecording())
+        assertFalse(engine.isRecordingFrames)
+        recDir.deleteRecursively()
+
+        engine.stop()
+    }
+
+    @Test
+    fun roomAppDatabaseV2GameProfileDaoAndCldc11ExtensionsWork() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.gameProfileDao()
+            val profile = com.example.data.GameProfileEntity(
+                gameId = "asphalt3",
+                compatibilityProfileKey = "nokia_s60",
+                width = 360,
+                height = 640,
+                scalingMode = "fit_screen",
+                fpsLimit = 90,
+                speedMultiplier = 1.5f,
+                enable3d = true,
+                enableMascot3d = true,
+                soundEnabled = false,
+                virtualMemoryMb = 96,
+                allowNetworking = true,
+                useKeypadMode = true
+            )
+            dao.upsert(profile)
+            val loaded = dao.getByGameId("asphalt3")
+            assertNotNull(loaded)
+            assertEquals("nokia_s60", loaded!!.compatibilityProfileKey)
+            assertEquals(360, loaded.width)
+            assertEquals(640, loaded.height)
+            assertEquals(90, loaded.fpsLimit)
+            assertEquals(1.5f, loaded.speedMultiplier, 0.01f)
+            assertTrue(loaded.allowNetworking)
+            assertFalse(loaded.soundEnabled)
+
+            dao.deleteByGameId("asphalt3")
+            assertNull(dao.getByGameId("asphalt3"))
+        } finally {
+            db.close()
+        }
+
+        // Verify CLDC 1.1 Calendar.add, BufferedReader.readLine, and ToneControl.setSequence
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val vm = VmInterpreter(emptyMap(), scope)
+        val runtime = MidpRuntime(
+            interpreter = vm,
+            screenWidth = 240,
+            screenHeight = 320,
+            resources = emptyMap(),
+            appProperties = emptyMap(),
+            rmsManager = RecordStoreManager(File(context.cacheDir, "test_rms_cldc")),
+            audioPlayer = AudioTonePlayer(scope),
+            onFrameReady = {},
+            onVibrate = {},
+            onNotifyDestroyed = {}
+        )
+        val (_, cal) = runtime.invokeNative("java/util/Calendar", "getInstance", "()Ljava/util/Calendar;", null, emptyList())
+        runtime.invokeNative("java/util/Calendar", "setTimeInMillis", "(J)V", cal, listOf(1_700_000_000_000L))
+        runtime.invokeNative("java/util/Calendar", "add", "(II)V", cal, listOf(java.util.Calendar.DAY_OF_MONTH, 5))
+        val (_, updatedMs) = runtime.invokeNative("java/util/Calendar", "getTimeInMillis", "()J", cal, emptyList())
+        assertTrue((updatedMs as Long) > 1_700_000_000_000L)
+
+        val isr = VmObject("java/io/InputStreamReader")
+        runtime.invokeNative(
+            "java/io/InputStreamReader",
+            "<init>",
+            "(Ljava/io/InputStream;)V",
+            isr,
+            listOf(VmObject("java/io/ByteArrayInputStream", nativeObj = java.io.ByteArrayInputStream("line1\nline2".toByteArray())))
+        )
+        val br = VmObject("java/io/BufferedReader")
+        runtime.invokeNative("java/io/BufferedReader", "<init>", "(Ljava/io/Reader;)V", br, listOf(isr))
+        assertEquals("line1", runtime.invokeNative("java/io/BufferedReader", "readLine", "()Ljava/lang/String;", br, emptyList()).second)
+        assertEquals("line2", runtime.invokeNative("java/io/BufferedReader", "readLine", "()Ljava/lang/String;", br, emptyList()).second)
+
+        runtime.release()
+        scope.cancel()
+    }
 }
+
 

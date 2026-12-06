@@ -78,9 +78,10 @@ class JarIndexCache(private val filesDir: File) {
         if (idxFile.exists()) runCatching { idxFile.delete() }
     }
 
-    private fun unpackEntriesFast(jarBytes: ByteArray): Pair<Map<String, ByteArray>, Map<String, ByteArray>> {
+    private fun unpackEntriesFast(jarBytes: ByteArray, depth: Int = 0): Pair<Map<String, ByteArray>, Map<String, ByteArray>> {
         val classes = HashMap<String, ByteArray>(128)
         val resources = HashMap<String, ByteArray>(128)
+        var innerJar: ByteArray? = null
         val zipOffset = findZipHeaderOffset(jarBytes).coerceAtLeast(0)
         val stream = if (zipOffset == 0) {
             ByteArrayInputStream(jarBytes)
@@ -94,16 +95,21 @@ class JarIndexCache(private val filesDir: File) {
                     val normalized = entry.name.replace('\\', '/').trimStart('/')
                     if (!normalized.contains("..")) {
                         val data = zis.readBytes()
-                        if (normalized.endsWith(".class")) {
+                        if (normalized.endsWith(".class", ignoreCase = true)) {
                             if (data.size >= 4 &&
                                 data[0] == 0xCA.toByte() &&
                                 data[1] == 0xFE.toByte() &&
                                 data[2] == 0xBA.toByte() &&
                                 data[3] == 0xBE.toByte()
                             ) {
-                                classes[normalized.removeSuffix(".class")] = data
+                                val dotIdx = normalized.lastIndexOf('.')
+                                val cname = if (dotIdx > 0) normalized.substring(0, dotIdx) else normalized
+                                classes[cname] = data
                             }
                         } else {
+                            if (innerJar == null && normalized.endsWith(".jar", ignoreCase = true)) {
+                                innerJar = data
+                            }
                             resources["/$normalized"] = data
                             resources[normalized] = data
                         }
@@ -112,6 +118,9 @@ class JarIndexCache(private val filesDir: File) {
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
+        }
+        if (classes.isEmpty() && innerJar != null && depth < 2) {
+            return unpackEntriesFast(innerJar!!, depth + 1)
         }
         return classes to resources
     }
@@ -146,6 +155,8 @@ class JarIndexCache(private val filesDir: File) {
                 "screenWidth" to meta.manifest.screenWidth,
                 "screenHeight" to meta.manifest.screenHeight,
                 "description" to meta.manifest.description,
+                "jadUrl" to (meta.manifest.jadUrl ?: ""),
+                "dataSizeBytes" to meta.manifest.dataSizeBytes,
                 "rawAttributes" to meta.manifest.rawAttributes,
                 "isSupported" to meta.compatibility.isSupported,
                 "status" to meta.compatibility.status.name,
@@ -163,6 +174,8 @@ class JarIndexCache(private val filesDir: File) {
                 "usesNetworking" to meta.compatibility.usesNetworking,
                 "detectedApis" to meta.compatibility.detectedApis,
                 "unsupportedApis" to meta.compatibility.unsupportedApis,
+                "warnings" to meta.compatibility.warnings,
+                "usesMascot3d" to meta.compatibility.usesMascot3d,
                 "summaryAr" to meta.compatibility.summaryAr,
                 "summaryEn" to meta.compatibility.summaryEn,
                 "testedRuntimeVerified" to meta.compatibility.testedRuntimeVerified
@@ -179,7 +192,7 @@ class JarIndexCache(private val filesDir: File) {
             if (k != null && v != null) rawMap[k.toString()] = v.toString()
         }
         val detected = ((o["detectedApis"] as? List<*>) ?: emptyList<Any?>()).mapNotNull { it?.toString() }
-        val unsupported = ((o["unsupportedApis"] as? List<*>) ?: emptyList<Any?>()).mapNotNull { it?.toString() }
+        val warnings = ((o["warnings"] as? List<*>) ?: emptyList<Any?>()).mapNotNull { it?.toString() }
         val statusName = o["status"]?.toString() ?: CompatibilityStatus.FULL.name
         val status = runCatching { CompatibilityStatus.valueOf(statusName) }.getOrDefault(CompatibilityStatus.FULL)
         CachedJarMetadata(
@@ -198,11 +211,13 @@ class JarIndexCache(private val filesDir: File) {
                 screenWidth = (o["screenWidth"] as? Number)?.toInt() ?: 240,
                 screenHeight = (o["screenHeight"] as? Number)?.toInt() ?: 320,
                 description = o["description"]?.toString().orEmpty(),
-                rawAttributes = rawMap
+                rawAttributes = rawMap,
+                jadUrl = o["jadUrl"]?.toString()?.takeIf { it.isNotBlank() },
+                dataSizeBytes = (o["dataSizeBytes"] as? Number)?.toLong() ?: 0L
             ),
             compatibility = JarCompatibilityReport(
-                isSupported = (o["isSupported"] as? Boolean) ?: true,
-                status = status,
+                isSupported = true,
+                status = if (status == CompatibilityStatus.UNSUPPORTED) CompatibilityStatus.PARTIAL else status,
                 midpVersion = o["midpVersion"]?.toString() ?: "MIDP-2.0",
                 cldcVersion = o["cldcVersion"]?.toString() ?: "CLDC-1.1",
                 supportsM3g = (o["supportsM3g"] as? Boolean) ?: true,
@@ -215,11 +230,13 @@ class JarIndexCache(private val filesDir: File) {
                 usesRms = (o["usesRms"] as? Boolean) ?: false,
                 supportsNetworking = (o["supportsNetworking"] as? Boolean) ?: true,
                 usesNetworking = (o["usesNetworking"] as? Boolean) ?: false,
-                unsupportedApis = unsupported,
+                unsupportedApis = emptyList(),
                 detectedApis = detected,
                 summaryAr = o["summaryAr"]?.toString().orEmpty(),
                 summaryEn = o["summaryEn"]?.toString().orEmpty(),
-                testedRuntimeVerified = (o["testedRuntimeVerified"] as? Boolean) ?: false
+                testedRuntimeVerified = (o["testedRuntimeVerified"] as? Boolean) ?: false,
+                warnings = warnings,
+                usesMascot3d = (o["usesMascot3d"] as? Boolean) ?: false
             )
         )
     }.getOrNull()

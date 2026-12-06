@@ -31,7 +31,9 @@ class JavaEmulatorApplication : Application() {
             applicationContext,
             AppDatabase::class.java,
             "java_emulator_pro.db"
-        ).build()
+        )
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .build()
         settingsStore = SettingsDataStore(applicationContext)
         repository = EmulatorRepository(applicationContext, database, settingsStore)
         engine = J2meEngine(applicationContext)

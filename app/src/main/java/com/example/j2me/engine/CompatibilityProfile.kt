@@ -36,6 +36,24 @@ enum class CompatibilityProfile(
         configProp = "CLDC-1.1",
         supportsNokiaUi = true
     ),
+    NOKIA_S40(
+        key = "nokia_s40",
+        labelAr = "نوكيا Series 40",
+        labelEn = "Nokia S40",
+        platformProp = "Nokia6300/07.21",
+        profilesProp = "MIDP-2.0",
+        configProp = "CLDC-1.1",
+        supportsNokiaUi = true
+    ),
+    NOKIA_S60(
+        key = "nokia_s60",
+        labelAr = "نوكيا Series 60",
+        labelEn = "Nokia S60",
+        platformProp = "NokiaN95_8GB/35.0.001",
+        profilesProp = "MIDP-2.1",
+        configProp = "CLDC-1.1",
+        supportsNokiaUi = true
+    ),
     SONY_ERICSSON(
         key = "sony_ericsson",
         labelAr = "توافق سوني إريكسون",
@@ -147,7 +165,12 @@ data class EmulationConfig(
     val fastLaunch: Boolean = true,
     val textureCacheEnabled: Boolean = true,
     val graphicsQuality: GraphicsQuality = GraphicsQuality.HIGH,
-    val compatibilityProfile: CompatibilityProfile = CompatibilityProfile.AUTO
+    val compatibilityProfile: CompatibilityProfile = CompatibilityProfile.AUTO,
+    val speedMultiplier: Float = 1.0f,
+    val allowNetworking: Boolean = false,
+    val enable3d: Boolean = true,
+    val enableMascot3d: Boolean = true,
+    val scalingMode: String = "fit"
 ) {
     fun resolvedPlatform(vendor: String?, classNames: Set<String> = emptySet()): String {
         if (compatibilityProfile != CompatibilityProfile.AUTO) {
@@ -157,8 +180,8 @@ data class EmulationConfig(
         return when {
             "sony" in v || "ericsson" in v || classNames.any { it.startsWith("com/sonyericsson") } ->
                 CompatibilityProfile.SONY_ERICSSON.platformProp
-            "samsung" in v -> CompatibilityProfile.SAMSUNG.platformProp
-            "motorola" in v -> CompatibilityProfile.MOTOROLA.platformProp
+            "samsung" in v || classNames.any { it.startsWith("com/samsung") } -> CompatibilityProfile.SAMSUNG.platformProp
+            "motorola" in v || classNames.any { it.startsWith("com/motorola") } -> CompatibilityProfile.MOTOROLA.platformProp
             "nokia" in v || classNames.any { it.startsWith("com/nokia") } ->
                 CompatibilityProfile.NOKIA.platformProp
             else -> CompatibilityProfile.AUTO.platformProp
@@ -174,7 +197,12 @@ data class PerGameOverride(
     val compatibilityProfileKey: String? = null,
     val graphicsQualityKey: String? = null,
     val virtualMemoryMb: Int? = null,
-    val useKeypadMode: Boolean? = null
+    val useKeypadMode: Boolean? = null,
+    val speedMultiplier: Float? = null,
+    val allowNetworking: Boolean? = null,
+    val enable3d: Boolean? = null,
+    val soundEnabled: Boolean? = null,
+    val scalingMode: String? = null
 ) {
     companion object {
         fun parseMap(json: String): Map<String, PerGameOverride> {
@@ -192,7 +220,12 @@ data class PerGameOverride(
                         compatibilityProfileKey = o["compatibilityProfileKey"]?.toString()?.takeIf { it.isNotBlank() },
                         graphicsQualityKey = o["graphicsQualityKey"]?.toString()?.takeIf { it.isNotBlank() },
                         virtualMemoryMb = (o["virtualMemoryMb"] as? Number)?.toInt()?.takeIf { it > 0 },
-                        useKeypadMode = o["useKeypadMode"] as? Boolean
+                        useKeypadMode = o["useKeypadMode"] as? Boolean,
+                        speedMultiplier = (o["speedMultiplier"] as? Number)?.toFloat()?.takeIf { it > 0f },
+                        allowNetworking = o["allowNetworking"] as? Boolean,
+                        enable3d = o["enable3d"] as? Boolean,
+                        soundEnabled = o["soundEnabled"] as? Boolean,
+                        scalingMode = o["scalingMode"]?.toString()?.takeIf { it.isNotBlank() }
                     )
                 }
                 out
@@ -210,6 +243,11 @@ data class PerGameOverride(
                 item.graphicsQualityKey?.let { o["graphicsQualityKey"] = it }
                 item.virtualMemoryMb?.let { o["virtualMemoryMb"] = it }
                 item.useKeypadMode?.let { o["useKeypadMode"] = it }
+                item.speedMultiplier?.let { o["speedMultiplier"] = it }
+                item.allowNetworking?.let { o["allowNetworking"] = it }
+                item.enable3d?.let { o["enable3d"] = it }
+                item.soundEnabled?.let { o["soundEnabled"] = it }
+                item.scalingMode?.let { o["scalingMode"] = it }
                 root[id] = o
             }
             return SimpleJson.stringify(root)

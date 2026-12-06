@@ -14,6 +14,7 @@ import com.example.data.EmulatorSettings
 import com.example.data.ExternalSiteEntity
 import com.example.data.GameCategory
 import com.example.data.GameEntity
+import com.example.data.GameProfileEntity
 import com.example.data.ImportResult
 import com.example.data.OnlineCatalogItem
 import com.example.data.ScalingMode
@@ -22,6 +23,8 @@ import com.example.data.StorageStats
 import com.example.data.UiThemePalette
 import com.example.data.VirtualButtonId
 import com.example.data.VirtualButtonLayout
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import com.example.gamepad.GamepadControllerManager
 import com.example.gamepad.GamepadLiveState
 import com.example.j2me.engine.CompatibilityProfile
@@ -110,8 +113,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val crashReports: StateFlow<List<CrashReport>> = engine.crashReportManager.reports
     val diagnosticLogs: StateFlow<List<DiagnosticLogEntry>> = DiagnosticsLogger.logs
     val diagnosticsSnapshot: StateFlow<RuntimeDiagnosticsSnapshot> = DiagnosticsLogger.snapshot
-    val perGameOverrides: StateFlow<Map<String, PerGameOverride>> = settingsStore.perGameOverridesFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    val perGameOverrides: StateFlow<Map<String, PerGameOverride>> = combine(
+        settingsStore.perGameOverridesFlow,
+        repository.gameProfiles
+    ) { dsMap, roomList ->
+        val merged = dsMap.toMutableMap()
+        for (entity in roomList) {
+            merged[entity.gameId] = entity.toPerGameOverride()
+        }
+        merged.toMap()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -164,6 +175,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _gameStatuses = MutableStateFlow<Map<String, GameLibraryStatus>>(emptyMap())
     val gameStatuses: StateFlow<Map<String, GameLibraryStatus>> = _gameStatuses.asStateFlow()
 
+    private val _emulationSpeed = MutableStateFlow(1.0f)
+    val emulationSpeed: StateFlow<Float> = _emulationSpeed.asStateFlow()
+
+    private val _isRecordingFrames = MutableStateFlow(false)
+    val isRecordingFrames: StateFlow<Boolean> = _isRecordingFrames.asStateFlow()
+
+    private val _autoTryStatus = MutableStateFlow<String?>(null)
+    val autoTryStatus: StateFlow<String?> = _autoTryStatus.asStateFlow()
+
+    private var autoTryJob: Job? = null
     private val runtimeVerifiedIds = linkedSetOf<String>()
 
     @Volatile
@@ -246,12 +267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     is EmulatorSessionState.Error -> {
                         if (activeId != null) {
-                            val msg = st.message.lowercase()
-                            cur[activeId] = if ("api" in msg || "mascot" in msg || "unsupported" in msg) {
-                                GameLibraryStatus.INCOMPATIBLE
-                            } else {
-                                GameLibraryStatus.FAILED
-                            }
+                            cur[activeId] = GameLibraryStatus.FAILED
                         }
                     }
                     EmulatorSessionState.Idle -> {
@@ -290,10 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return@mapNotNull null
                     }
                     val verified = runtimeVerifiedIds.contains(game.id)
-                    setGameStatus(
-                        game.id,
-                        if (parsed.compatibility.isSupported) GameLibraryStatus.READY else GameLibraryStatus.INCOMPATIBLE
-                    )
+                    setGameStatus(game.id, GameLibraryStatus.READY)
                     GameCompatibilityReportItem(
                         id = game.id,
                         title = game.title,
@@ -349,10 +362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     setGameStatus(game.id, GameLibraryStatus.FAILED)
                     return@withContext null
                 }
-            setGameStatus(
-                game.id,
-                if (parsed.compatibility.isSupported) GameLibraryStatus.READY else GameLibraryStatus.INCOMPATIBLE
-            )
+            setGameStatus(game.id, GameLibraryStatus.READY)
             parsed.compatibility.copy(testedRuntimeVerified = runtimeVerifiedIds.contains(game.id))
         }
 
@@ -395,7 +405,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _sortOrder.value = order
     }
 
-    fun launchGame(game: GameEntity, customWidth: Int? = null, customHeight: Int? = null) {
+    fun launchGame(
+        game: GameEntity,
+        customWidth: Int? = null,
+        customHeight: Int? = null,
+        overrideProfile: CompatibilityProfile? = null
+    ) {
         viewModelScope.launch {
             _activeGame.value = game
             setGameStatus(game.id, GameLibraryStatus.PREPARING)
@@ -407,22 +422,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.markPlayed(game.id)
             val s = settings.value
-            val override = perGameOverrides.value[game.id]
+            val roomProfile = withContext(Dispatchers.IO) { repository.getGameProfile(game.id) }
+            val override = roomProfile?.toPerGameOverride() ?: perGameOverrides.value[game.id]
             val w = customWidth ?: override?.width ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
             val h = customHeight ?: override?.height ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
-            val profile = override?.compatibilityProfileKey?.let { CompatibilityProfile.fromKey(it) } ?: s.compatibilityProfile
+            val profile = overrideProfile
+                ?: override?.compatibilityProfileKey?.let { CompatibilityProfile.fromKey(it) }
+                ?: s.compatibilityProfile
             val quality = override?.graphicsQualityKey?.let { GraphicsQuality.fromKey(it) } ?: s.graphicsQuality
+            val speed = (override?.speedMultiplier ?: 1.0f).coerceIn(0.25f, 4.0f)
+            _emulationSpeed.value = speed
+            engine.soundEnabled = override?.soundEnabled ?: s.soundEnabled
+            val enable3d = override?.enable3d ?: true
             val config = EmulationConfig(
                 screenWidth = w,
                 screenHeight = h,
                 midpVersion = s.midpVersion,
                 cldcVersion = s.cldcVersion,
                 virtualMemoryMb = override?.virtualMemoryMb ?: s.virtualMemoryMb,
-                fpsLimit = (override?.fpsLimit ?: s.fpsLimit).coerceIn(15, 60),
+                fpsLimit = (override?.fpsLimit ?: s.fpsLimit).coerceIn(15, 120),
                 fastLaunch = s.fastLaunch,
                 textureCacheEnabled = s.textureCacheEnabled,
                 graphicsQuality = quality,
-                compatibilityProfile = profile
+                compatibilityProfile = profile,
+                speedMultiplier = speed,
+                allowNetworking = override?.allowNetworking ?: false,
+                enable3d = enable3d,
+                enableMascot3d = roomProfile?.enableMascot3d ?: enable3d,
+                scalingMode = override?.scalingMode ?: s.scalingMode.name.lowercase()
             )
             val jadAttrs = game.localJadPath?.let { path ->
                 runCatching {
@@ -430,6 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (f.exists()) JarPackageParser.parseJadText(f.readText()) else emptyMap()
                 }.getOrDefault(emptyMap())
             } ?: emptyMap()
+            _isRecordingFrames.value = engine.isRecordingFrames
             engine.startJar(
                 gameId = game.id,
                 jarBytes = bytes,
@@ -438,6 +466,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 overrideHeight = h,
                 config = config
             )
+        }
+    }
+
+    fun retryWithProfile(profile: CompatibilityProfile) {
+        val game = _activeGame.value ?: return
+        autoTryJob?.cancel()
+        _autoTryStatus.value = null
+        updatePerGameOverride(game.id) { cur ->
+            cur.copy(compatibilityProfileKey = profile.key)
+        }
+        launchGame(game, overrideProfile = profile)
+    }
+
+    fun startAutoTryProfiles() {
+        val game = _activeGame.value ?: return
+        autoTryJob?.cancel()
+        val candidates = listOf(
+            CompatibilityProfile.NOKIA,
+            CompatibilityProfile.NOKIA_S40,
+            CompatibilityProfile.NOKIA_S60,
+            CompatibilityProfile.SONY_ERICSSON,
+            CompatibilityProfile.SAMSUNG,
+            CompatibilityProfile.MOTOROLA
+        )
+        autoTryJob = viewModelScope.launch {
+            val ar = settings.value.language == AppLanguage.AR
+            for (profile in candidates) {
+                _autoTryStatus.value = if (ar) "تجربة ملف: ${profile.labelAr}" else "Trying ${profile.labelEn}..."
+                val beforeFrame = frameBitmap.value
+                launchGame(game, overrideProfile = profile)
+                var waited = 0L
+                var succeeded = false
+                var errored = false
+                while (waited < 3500L) {
+                    delay(200L)
+                    waited += 200L
+                    val st = engine.sessionState.value
+                    if (st is EmulatorSessionState.Error) {
+                        errored = true
+                        break
+                    }
+                    val curFrame = frameBitmap.value
+                    if (st is EmulatorSessionState.Running && curFrame != null && curFrame !== beforeFrame) {
+                        succeeded = true
+                        break
+                    }
+                }
+                if (succeeded || (!errored && engine.sessionState.value is EmulatorSessionState.Running)) {
+                    updatePerGameOverride(game.id) { cur ->
+                        cur.copy(compatibilityProfileKey = profile.key)
+                    }
+                    _autoTryStatus.value = null
+                    showMessage(
+                        if (ar) "نجح التشغيل بملف: ${profile.labelAr}" else "Launched with ${profile.labelEn}"
+                    )
+                    return@launch
+                }
+            }
+            _autoTryStatus.value = null
+            showMessage(
+                if (ar) "انتهت تجربة جميع الملفات المتاحة" else "Finished testing all device profiles"
+            )
+        }
+    }
+
+    fun setEmulationSpeed(multiplier: Float) {
+        val clamped = multiplier.coerceIn(0.25f, 4.0f)
+        _emulationSpeed.value = clamped
+        engine.setSpeedMultiplier(clamped)
+        _activeGame.value?.let { g ->
+            updatePerGameOverride(g.id) { cur -> cur.copy(speedMultiplier = clamped) }
+        }
+        val ar = settings.value.language == AppLanguage.AR
+        showMessage(if (ar) "سرعة المحاكاة: ${clamped}x" else "Speed: ${clamped}x")
+    }
+
+    fun toggleFrameRecording() {
+        val ar = settings.value.language == AppLanguage.AR
+        if (engine.isRecordingFrames) {
+            val dir = engine.stopFrameRecording()
+            _isRecordingFrames.value = false
+            showMessage(
+                if (ar) "تم حفظ تسجيل الإطارات: ${dir?.name ?: "recordings"}"
+                else "Saved frame recording: ${dir?.name ?: "recordings"}"
+            )
+        } else {
+            engine.startFrameRecording()
+            _isRecordingFrames.value = true
+            showMessage(if (ar) "بدأ تسجيل الإطارات..." else "Started recording frames...")
         }
     }
 
@@ -451,12 +568,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePerGameOverride(gameId: String, transform: (PerGameOverride) -> PerGameOverride) {
         viewModelScope.launch {
-            settingsStore.updatePerGameOverride(gameId, transform)
+            val existingRoom = withContext(Dispatchers.IO) { repository.getGameProfile(gameId) }
+            val base = existingRoom?.toPerGameOverride()
+                ?: perGameOverrides.value[gameId]
+                ?: PerGameOverride(gameId = gameId)
+            val updated = transform(base)
+            val game = withContext(Dispatchers.IO) { repository.getGameById(gameId) }
+            val entity = GameProfileEntity.fromOverride(
+                o = updated,
+                defaultWidth = game?.screenWidth ?: settings.value.defaultWidth,
+                defaultHeight = game?.screenHeight ?: settings.value.defaultHeight
+            )
+            withContext(Dispatchers.IO) {
+                repository.saveGameProfile(entity)
+            }
+            settingsStore.updatePerGameOverride(gameId) { updated }
         }
     }
 
     fun clearPerGameOverride(gameId: String) {
         viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.deleteGameProfile(gameId)
+            }
             settingsStore.clearPerGameOverride(gameId)
         }
     }
@@ -672,11 +806,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAndCloseGame() {
+        autoTryJob?.cancel()
+        _autoTryStatus.value = null
+        if (engine.isRecordingFrames) engine.stopFrameRecording()
+        _isRecordingFrames.value = false
         engine.stop()
         _activeGame.value = null
     }
 
     fun stopAndResetEngine() {
+        autoTryJob?.cancel()
+        _autoTryStatus.value = null
+        if (engine.isRecordingFrames) engine.stopFrameRecording()
+        _isRecordingFrames.value = false
         engine.resetEngine()
         _activeGame.value = null
         val ar = settings.value.language == AppLanguage.AR
@@ -887,18 +1029,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun captureScreenshot(): String? {
-        val bmp = frameBitmap.value ?: return null
-        val game = _activeGame.value
-        val dir = File(app.filesDir, "screenshots").apply { mkdirs() }
-        val file = File(dir, "${game?.id ?: "shot"}_${System.currentTimeMillis()}.png")
-        return runCatching {
-            file.outputStream().use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            val ar = settings.value.language == AppLanguage.AR
-            showMessage(if (ar) "تم حفظ لقطة الشاشة: ${file.name}" else "Screenshot saved: ${file.name}")
-            file.absolutePath
-        }.getOrNull()
+        val file = engine.captureSingleScreenshot() ?: return null
+        val ar = settings.value.language == AppLanguage.AR
+        showMessage(if (ar) "تم حفظ لقطة الشاشة: ${file.name}" else "Screenshot saved: ${file.name}")
+        return file.absolutePath
     }
 
     fun getLayoutFor(profileKey: String, mode: ControllerMode, isLandscape: Boolean): List<VirtualButtonLayout> {
