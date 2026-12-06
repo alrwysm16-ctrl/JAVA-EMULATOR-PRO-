@@ -26,7 +26,11 @@ import com.example.gamepad.GamepadControllerManager
 import com.example.gamepad.GamepadLiveState
 import com.example.j2me.engine.EmulatorSessionState
 import com.example.j2me.engine.J2meEngine
+import com.example.j2me.parser.JarCompatibilityReport
 import com.example.j2me.parser.JarPackageParser
+import com.example.ui.screens.GameCompatibilityReportItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +106,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingJadAttrs = MutableStateFlow<Map<String, String>>(emptyMap())
     val pendingJadAttrs: StateFlow<Map<String, String>> = _pendingJadAttrs.asStateFlow()
 
+    private val _compatibilityReports = MutableStateFlow<List<GameCompatibilityReportItem>>(emptyList())
+    val compatibilityReports: StateFlow<List<GameCompatibilityReportItem>> = _compatibilityReports.asStateFlow()
+
+    private val _inspectedCompatibilityItem = MutableStateFlow<GameCompatibilityReportItem?>(null)
+    val inspectedCompatibilityItem: StateFlow<GameCompatibilityReportItem?> = _inspectedCompatibilityItem.asStateFlow()
+
+    private val _isScanningCompatibility = MutableStateFlow(false)
+    val isScanningCompatibility: StateFlow<Boolean> = _isScanningCompatibility.asStateFlow()
+
+    private val runtimeVerifiedIds = linkedSetOf<String>()
+
     @Volatile
     var isGamepadCaptureActive: Boolean = false
 
@@ -153,7 +168,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gamepadManager.importMappingsJson(raw)
             }
         }
+        viewModelScope.launch {
+            engine.frameBitmap.collect { bmp ->
+                val g = _activeGame.value
+                if (bmp != null && g != null) {
+                    runtimeVerifiedIds.add(g.id)
+                }
+            }
+        }
     }
+
+    fun scanLibraryCompatibility() {
+        viewModelScope.launch {
+            _isScanningCompatibility.value = true
+            val list = withContext(Dispatchers.IO) {
+                allGames.value.mapNotNull { game ->
+                    val bytes = repository.loadJarBytesForGame(game) ?: return@mapNotNull null
+                    val parsed = runCatching {
+                        JarPackageParser.parseJarBytes(bytes, fallbackName = game.title)
+                    }.getOrNull() ?: return@mapNotNull null
+                    val verified = runtimeVerifiedIds.contains(game.id)
+                    GameCompatibilityReportItem(
+                        id = game.id,
+                        title = game.title,
+                        vendor = parsed.manifest.vendor,
+                        resolution = "${parsed.manifest.screenWidth}×${parsed.manifest.screenHeight}",
+                        isExternalInspection = false,
+                        gameEntity = game,
+                        report = parsed.compatibility.copy(testedRuntimeVerified = verified)
+                    )
+                }
+            }
+            _compatibilityReports.value = list
+            _isScanningCompatibility.value = false
+        }
+    }
+
+    fun inspectExternalJarCompatibility(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: return@runCatching null
+                    val parsed = JarPackageParser.parseJarBytes(bytes, _pendingJadAttrs.value)
+                    GameCompatibilityReportItem(
+                        id = "external_${System.currentTimeMillis()}",
+                        title = parsed.manifest.name,
+                        vendor = parsed.manifest.vendor,
+                        resolution = "${parsed.manifest.screenWidth}×${parsed.manifest.screenHeight}",
+                        isExternalInspection = true,
+                        gameEntity = null,
+                        report = parsed.compatibility
+                    )
+                }.getOrNull()
+            }
+            if (result != null) {
+                _inspectedCompatibilityItem.value = result
+            } else {
+                val ar = settings.value.language == AppLanguage.AR
+                showMessage(if (ar) "تعذر فحص ملف JAR المحدد" else "Failed to inspect selected JAR file")
+            }
+        }
+    }
+
+    suspend fun inspectSingleGameCompatibility(game: GameEntity): JarCompatibilityReport? =
+        withContext(Dispatchers.IO) {
+            val bytes = repository.loadJarBytesForGame(game) ?: return@withContext null
+            val parsed = runCatching { JarPackageParser.parseJarBytes(bytes, fallbackName = game.title) }.getOrNull()
+                ?: return@withContext null
+            parsed.compatibility.copy(testedRuntimeVerified = runtimeVerifiedIds.contains(game.id))
+        }
 
     fun dismissWelcomeDialog() {
         _showWelcomeDialog.value = false

@@ -92,6 +92,7 @@ fun SettingsScreen(
         )
 
         LazyColumn(
+            modifier = Modifier.testTag("settings_list"),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -255,6 +256,15 @@ fun SettingsScreen(
                         OutlinedButton(onClick = { onNavigate("backup") }, modifier = Modifier.weight(1f)) {
                             Text(if (strings.isArabic) "نسخ احتياطي" else "Backup", maxLines = 1)
                         }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { onNavigate("compatibility_checker") },
+                        modifier = Modifier.fillMaxWidth().testTag("settings_compat_checker_btn")
+                    ) {
+                        Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings.compatibilityChecker, maxLines = 1)
                     }
                 }
             }

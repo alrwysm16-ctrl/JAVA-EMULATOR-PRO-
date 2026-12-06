@@ -15,6 +15,7 @@ val ElectricLavender = Color(0xFFC084FC)
 val SoftGlowLavender = Color(0xFFE0AAFF)
 
 val CyberCyan = Color(0xFF00F5D4)
+val NeonEmerald = Color(0xFF10B981)
 val InfoBlue = Color(0xFF60A5FA)
 val ArcadeMagenta = Color(0xFFFF007F)
 val RetroGold = Color(0xFFFBBF24)

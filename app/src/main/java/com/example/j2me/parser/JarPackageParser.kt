@@ -20,12 +20,32 @@ data class J2meManifestInfo(
     val rawAttributes: Map<String, String>
 )
 
+enum class CompatibilityStatus(val ar: String, val en: String) {
+    FULL("متوافق بالكامل", "FULL"),
+    PARTIAL("متوافق جزئياً", "PARTIAL"),
+    UNSUPPORTED("غير مدعوم", "UNSUPPORTED")
+}
+
 data class JarCompatibilityReport(
     val isSupported: Boolean,
+    val status: CompatibilityStatus,
+    val midpVersion: String,
+    val cldcVersion: String,
+    val supportsM3g: Boolean,
+    val usesM3g: Boolean,
+    val supportsAudio: Boolean,
+    val usesAudio: Boolean,
+    val supportsGameCanvas: Boolean,
+    val usesGameCanvas: Boolean,
+    val supportsRms: Boolean,
+    val usesRms: Boolean,
+    val supportsNetworking: Boolean,
+    val usesNetworking: Boolean,
     val unsupportedApis: List<String>,
     val detectedApis: List<String>,
     val summaryAr: String,
-    val summaryEn: String
+    val summaryEn: String,
+    val testedRuntimeVerified: Boolean = false
 )
 
 data class ParsedJarPackage(
@@ -180,7 +200,12 @@ object JarPackageParser {
             rawAttributes = mergedAttrs
         )
 
-        val compat = analyzeCompatibility(classes, resolvedMainClass)
+        val compat = analyzeCompatibility(
+            classes = classes,
+            mainClass = resolvedMainClass,
+            midpProfile = resolvedProfile,
+            cldcConfig = resolvedConfig
+        )
 
         return ParsedJarPackage(
             manifest = manifestInfo,
@@ -209,9 +234,19 @@ object JarPackageParser {
         return midlet1Class ?: manifestMain ?: classes.keys.firstOrNull()
     }
 
-    fun analyzeCompatibility(classes: Map<String, ByteArray>, mainClass: String?): JarCompatibilityReport {
+    fun analyzeCompatibility(
+        classes: Map<String, ByteArray>,
+        mainClass: String?,
+        midpProfile: String = "MIDP-2.0",
+        cldcConfig: String = "CLDC-1.1"
+    ): JarCompatibilityReport {
         val detected = linkedSetOf<String>()
         val unsupported = linkedSetOf<String>()
+        var usesM3g = false
+        var usesAudio = false
+        var usesGameCanvas = false
+        var usesRms = false
+        var usesNetworking = false
 
         if (mainClass == null || !classes.containsKey(mainClass)) {
             unsupported.add("Missing MIDlet main class (${mainClass ?: "unspecified"})")
@@ -221,35 +256,99 @@ object JarPackageParser {
             val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
             for (ref in cf.referencedClasses) {
                 when {
-                    ref.startsWith("javax/microedition/lcdui/game/") -> detected.add("MIDP 2.0 Game API")
-                    ref.startsWith("javax/microedition/lcdui/") -> detected.add("MIDP LCDUI")
-                    ref.startsWith("javax/microedition/rms/") -> detected.add("RMS Storage")
-                    ref.startsWith("javax/microedition/media/") -> detected.add("MMAPI Media")
-                    ref.startsWith("com/nokia/mid/") -> detected.add("Nokia UI/Sound")
-                    ref.startsWith("javax/microedition/m3g/") -> unsupported.add("JSR-184 Mobile 3D Graphics (javax.microedition.m3g)")
-                    ref.startsWith("com/mascotcapsule/") -> unsupported.add("Mascot Capsule 3D Engine (com.mascotcapsule)")
-                    ref.startsWith("javax/bluetooth/") -> unsupported.add("JSR-82 Bluetooth API (javax.bluetooth)")
+                    ref.startsWith("javax/microedition/m3g/") -> {
+                        detected.add("JSR-184 Mobile 3D Graphics (M3G)")
+                        usesM3g = true
+                    }
+                    ref.startsWith("javax/microedition/lcdui/game/") -> {
+                        detected.add("MIDP 2.0 Game API")
+                        usesGameCanvas = true
+                    }
+                    ref.startsWith("javax/microedition/lcdui/") -> {
+                        detected.add("MIDP LCDUI")
+                    }
+                    ref.startsWith("javax/microedition/rms/") -> {
+                        detected.add("RMS Storage")
+                        usesRms = true
+                    }
+                    ref.startsWith("javax/microedition/media/") -> {
+                        detected.add("MMAPI Media")
+                        usesAudio = true
+                    }
+                    ref.startsWith("com/nokia/mid/sound/") -> {
+                        detected.add("Nokia Sound API")
+                        usesAudio = true
+                    }
+                    ref.startsWith("com/nokia/mid/") -> {
+                        detected.add("Nokia UI API")
+                    }
+                    ref.startsWith("javax/microedition/io/") -> {
+                        detected.add("GCF Networking (Offline Stub)")
+                        usesNetworking = true
+                    }
+                    ref.startsWith("com/mascotcapsule/") -> {
+                        unsupported.add("Mascot Capsule 3D Engine (com.mascotcapsule)")
+                    }
+                    ref.startsWith("javax/bluetooth/") -> {
+                        unsupported.add("JSR-82 Bluetooth API (javax.bluetooth)")
+                    }
+                    ref.startsWith("javax/microedition/location/") -> {
+                        unsupported.add("JSR-179 Location API (javax.microedition.location)")
+                    }
+                    ref.startsWith("javax/microedition/pim/") -> {
+                        unsupported.add("JSR-75 PIM/Contacts API (javax.microedition.pim)")
+                    }
+                    ref.startsWith("javax/microedition/m2g/") -> {
+                        unsupported.add("JSR-226 Scalable 2D Vector Graphics (javax.microedition.m2g)")
+                    }
                 }
             }
         }
 
-        val ok = unsupported.isEmpty()
-        val summaryAr = if (ok) {
-            "متوافق مع محرك Java ME ثنائي الأبعاد (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
-        } else {
-            "تتطلب هذه اللعبة واجهات غير مدعومة في المحرك الحالي: ${unsupported.joinToString("، ")}"
+        val status = when {
+            unsupported.isNotEmpty() -> CompatibilityStatus.UNSUPPORTED
+            usesNetworking -> CompatibilityStatus.PARTIAL
+            else -> CompatibilityStatus.FULL
         }
-        val summaryEn = if (ok) {
-            "Compatible with J2ME 2D runtime (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
-        } else {
-            "This JAR requires APIs not yet supported by the runtime: ${unsupported.joinToString(", ")}"
+        val ok = unsupported.isEmpty()
+        val modeLabelAr = if (usesM3g) "ثنائي وثلاثي الأبعاد (M3G + OpenGL ES 2.0)" else "ثنائي الأبعاد"
+        val modeLabelEn = if (usesM3g) "2D & 3D M3G (OpenGL ES 2.0)" else "2D"
+        val summaryAr = when (status) {
+            CompatibilityStatus.FULL ->
+                "متوافق بالكامل مع محرك Java ME $modeLabelAr (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
+            CompatibilityStatus.PARTIAL ->
+                "متوافق جزئياً ($modeLabelAr): الشبكات تعمل بوضع أوفلاين (${detected.joinToString(", ")})"
+            CompatibilityStatus.UNSUPPORTED ->
+                "تتطلب هذه اللعبة واجهات غير مدعومة في المحرك الحالي: ${unsupported.joinToString("، ")}"
+        }
+        val summaryEn = when (status) {
+            CompatibilityStatus.FULL ->
+                "Full compatibility with J2ME $modeLabelEn runtime (${detected.joinToString(", ").ifBlank { "MIDP/CLDC" }})"
+            CompatibilityStatus.PARTIAL ->
+                "Partial compatibility ($modeLabelEn): networking uses offline IOException fallback (${detected.joinToString(", ")})"
+            CompatibilityStatus.UNSUPPORTED ->
+                "This JAR requires APIs not yet supported by the runtime: ${unsupported.joinToString(", ")}"
         }
         return JarCompatibilityReport(
             isSupported = ok,
+            status = status,
+            midpVersion = midpProfile,
+            cldcVersion = cldcConfig,
+            supportsM3g = true,
+            usesM3g = usesM3g,
+            supportsAudio = true,
+            usesAudio = usesAudio,
+            supportsGameCanvas = true,
+            usesGameCanvas = usesGameCanvas,
+            supportsRms = true,
+            usesRms = usesRms,
+            supportsNetworking = false,
+            usesNetworking = usesNetworking,
             unsupportedApis = unsupported.toList(),
             detectedApis = detected.toList(),
             summaryAr = summaryAr,
-            summaryEn = summaryEn
+            summaryEn = summaryEn,
+            testedRuntimeVerified = false
         )
     }
 

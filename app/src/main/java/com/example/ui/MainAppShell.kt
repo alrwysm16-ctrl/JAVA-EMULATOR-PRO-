@@ -76,6 +76,9 @@ fun MainAppShell(
     val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val showWelcome by viewModel.showWelcomeDialog.collectAsStateWithLifecycle()
+    val compatReports by viewModel.compatibilityReports.collectAsStateWithLifecycle()
+    val inspectedCompat by viewModel.inspectedCompatibilityItem.collectAsStateWithLifecycle()
+    val isScanningCompat by viewModel.isScanningCompatibility.collectAsStateWithLifecycle()
 
     val isArabic = settings.language == AppLanguage.AR
     val strings = remember(settings.language) { AppStrings.forLanguage(settings.language) }
@@ -139,6 +142,9 @@ fun MainAppShell(
     val importBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importBackupFromUri(uri)
     }
+    val inspectCompatJarLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.inspectExternalJarCompatibility(uri)
+    }
 
     fun navigateTo(route: String) {
         scope.launch { drawerState.close() }
@@ -163,6 +169,7 @@ fun MainAppShell(
             DrawerNavItem("favorites", strings.favorites, Icons.Filled.Star),
             DrawerNavItem("history", strings.playHistory, Icons.Filled.History),
             DrawerNavItem("file_manager", strings.fileManager, Icons.Filled.Storage),
+            DrawerNavItem("compatibility_checker", strings.compatibilityChecker, Icons.Filled.VerifiedUser),
             DrawerNavItem("settings", strings.emulatorSettings, Icons.Filled.Settings),
             DrawerNavItem("gamepad_settings", strings.gamepadSettings, Icons.Filled.Gamepad),
             DrawerNavItem("customize_controls?profile=global", strings.customizeControls, Icons.Filled.Tune),
@@ -468,6 +475,22 @@ fun MainAppShell(
                                             )
                                         }
 
+                                        composable("compatibility_checker") {
+                                            LaunchedEffect(allGames.size) {
+                                                viewModel.scanLibraryCompatibility()
+                                            }
+                                            CompatibilityCheckerScreen(
+                                                strings = strings,
+                                                reports = compatReports,
+                                                inspectedExternal = inspectedCompat,
+                                                isScanning = isScanningCompat,
+                                                onBack = { navController.popBackStack() },
+                                                onRescanLibrary = viewModel::scanLibraryCompatibility,
+                                                onInspectExternalJar = { inspectCompatJarLauncher.launch(arrayOf("*/*")) },
+                                                onPlayGame = ::playAndOpenPlayer
+                                            )
+                                        }
+
                                         composable("settings") {
                                             SettingsScreen(
                                                 strings = strings,
@@ -588,7 +611,8 @@ fun MainAppShell(
                         coverTargetGameId = g.id
                         infoGame = null
                         pickCoverLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    }
+                    },
+                    onInspectCompatibility = viewModel::inspectSingleGameCompatibility
                 )
             }
 

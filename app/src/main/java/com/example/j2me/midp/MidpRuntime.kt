@@ -2,6 +2,7 @@ package com.example.j2me.midp
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.example.j2me.m3g.M3gNativeBridge
 import com.example.j2me.vm.VmArray
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
@@ -13,6 +14,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.Charset
@@ -130,6 +133,10 @@ class MidpRuntime(
 
     private val timers = mutableListOf<Boolean>()
 
+    private val m3gBridge: M3gNativeBridge by lazy {
+        M3gNativeBridge(::lookupResource, ::asJavaString)
+    }
+
     internal fun asJavaString(v: Any?): String? = when (v) {
         is String -> v
         is VmObject -> (v.nativeObj as? String) ?: (v.fields["_str"] as? String)
@@ -148,6 +155,34 @@ class MidpRuntime(
             ?: resources[clean]
             ?: resources["/$clean"]
             ?: resources.entries.firstOrNull { it.key.equals(clean, ignoreCase = true) || it.key.equals("/$clean", ignoreCase = true) }?.value
+    }
+
+    fun resolveBuiltInStaticField(owner: String, fieldName: String): Any? {
+        if (owner.startsWith("javax/microedition/m3g/")) {
+            return m3gBridge.resolveStaticField(owner, fieldName)
+        }
+        return when (owner) {
+            "javax/microedition/lcdui/Canvas",
+            "com/nokia/mid/ui/FullCanvas",
+            "javax/microedition/lcdui/game/GameCanvas" -> when (fieldName) {
+                "UP" -> 1; "DOWN" -> 6; "LEFT" -> 2; "RIGHT" -> 5; "FIRE" -> 8
+                "GAME_A" -> 9; "GAME_B" -> 10; "GAME_C" -> 11; "GAME_D" -> 12
+                "KEY_NUM0" -> 48; "KEY_NUM1" -> 49; "KEY_NUM2" -> 50; "KEY_NUM3" -> 51
+                "KEY_NUM4" -> 52; "KEY_NUM5" -> 53; "KEY_NUM6" -> 54; "KEY_NUM7" -> 55
+                "KEY_NUM8" -> 56; "KEY_NUM9" -> 57; "KEY_STAR" -> 42; "KEY_POUND" -> 35
+                "UP_PRESSED" -> (1 shl 1); "DOWN_PRESSED" -> (1 shl 6)
+                "LEFT_PRESSED" -> (1 shl 2); "RIGHT_PRESSED" -> (1 shl 5)
+                "FIRE_PRESSED" -> (1 shl 8)
+                else -> null
+            }
+            "javax/microedition/lcdui/Graphics" -> when (fieldName) {
+                "HCENTER" -> 1; "VCENTER" -> 2; "LEFT" -> 4; "RIGHT" -> 8
+                "TOP" -> 16; "BOTTOM" -> 32; "BASELINE" -> 64
+                "SOLID" -> 0; "DOTTED" -> 1
+                else -> null
+            }
+            else -> null
+        }
     }
 
     suspend fun dispatchRepaint() {
@@ -352,6 +387,7 @@ class MidpRuntime(
 
     fun release() {
         timers.indices.forEach { timers[it] = false }
+        runCatching { m3gBridge.release() }
         runCatching { screenBitmap.recycle() }
         runCatching { offscreenBitmap.recycle() }
     }
@@ -363,6 +399,10 @@ class MidpRuntime(
         receiver: Any?,
         args: List<Any?>
     ): Pair<Boolean, Any?> {
+        // JSR-184 Mobile 3D Graphics API
+        if (owner.startsWith("javax/microedition/m3g/")) {
+            return m3gBridge.invokeNative(owner, name, desc, receiver, args)
+        }
         // java/lang/Object
         if (owner == "java/lang/Object") {
             return when (name) {
@@ -644,13 +684,22 @@ class MidpRuntime(
                     val destPos = VmArray.toInt(args[3])
                     val length = VmArray.toInt(args[4])
                     if (src != null && dest != null && length > 0) {
-                        if (src === dest && destPos > srcPos) {
-                            for (i in (length - 1) downTo 0) {
-                                dest.setAt(destPos + i, src.getAt(srcPos + i))
+                        when {
+                            src.intData != null && dest.intData != null ->
+                                System.arraycopy(src.intData, srcPos, dest.intData, destPos, minOf(length, src.size - srcPos, dest.size - destPos).coerceAtLeast(0))
+                            src.byteData != null && dest.byteData != null ->
+                                System.arraycopy(src.byteData, srcPos, dest.byteData, destPos, minOf(length, src.size - srcPos, dest.size - destPos).coerceAtLeast(0))
+                            src.floatData != null && dest.floatData != null ->
+                                System.arraycopy(src.floatData, srcPos, dest.floatData, destPos, minOf(length, src.size - srcPos, dest.size - destPos).coerceAtLeast(0))
+                            src === dest && destPos > srcPos -> {
+                                for (i in (length - 1) downTo 0) {
+                                    dest.setAt(destPos + i, src.getAt(srcPos + i))
+                                }
                             }
-                        } else {
-                            for (i in 0 until length) {
-                                dest.setAt(destPos + i, src.getAt(srcPos + i))
+                            else -> {
+                                for (i in 0 until length) {
+                                    dest.setAt(destPos + i, src.getAt(srcPos + i))
+                                }
                             }
                         }
                     }
@@ -666,6 +715,10 @@ class MidpRuntime(
                         "microedition.locale" -> "en-US"
                         "microedition.encoding" -> "UTF-8"
                         "microedition.commports" -> ""
+                        "microedition.m3g.version" -> "1.1"
+                        "microedition.m3g.supportAntialiasing" -> "true"
+                        "microedition.media.version" -> "1.1"
+                        "microedition.amms.version" -> "1.0"
                         else -> appProperties[key]
                     }
                     true to prop
@@ -1038,51 +1091,57 @@ class MidpRuntime(
         if (owner == "java/io/DataInputStream") {
             val obj = receiver as VmObject
             val dis = obj.nativeObj as? DataInputStream
-            return when (name) {
-                "<init>" -> {
-                    val raw = asInputStream(args.firstOrNull()) ?: ByteArrayInputStream(ByteArray(0))
-                    obj.nativeObj = DataInputStream(raw)
-                    true to Unit
-                }
-                "read" -> {
-                    if (dis == null) true to -1
-                    else if (args.isEmpty()) true to dis.read()
-                    else {
-                        val arr = args[0] as? VmArray ?: return true to -1
-                        val b = arr.byteData ?: return true to -1
-                        val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
-                        val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
-                        true to dis.read(b, off, len)
+            return try {
+                when (name) {
+                    "<init>" -> {
+                        val raw = asInputStream(args.firstOrNull()) ?: ByteArrayInputStream(ByteArray(0))
+                        obj.nativeObj = DataInputStream(raw)
+                        true to Unit
                     }
-                }
-                "readFully" -> {
-                    val arr = args[0] as? VmArray
-                    val b = arr?.byteData
-                    if (dis != null && b != null) {
-                        val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
-                        val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
-                        dis.readFully(b, off, len)
+                    "read" -> {
+                        if (dis == null) true to -1
+                        else if (args.isEmpty()) true to dis.read()
+                        else {
+                            val arr = args[0] as? VmArray ?: return true to -1
+                            val b = arr.byteData ?: return true to -1
+                            val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
+                            val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
+                            true to dis.read(b, off, len)
+                        }
                     }
-                    true to Unit
+                    "readFully" -> {
+                        val arr = args[0] as? VmArray
+                        val b = arr?.byteData
+                        if (dis != null && b != null) {
+                            val off = if (args.size > 1) VmArray.toInt(args[1]) else 0
+                            val len = if (args.size > 2) VmArray.toInt(args[2]) else b.size
+                            dis.readFully(b, off, len)
+                        }
+                        true to Unit
+                    }
+                    "skipBytes" -> true to (dis?.skipBytes(VmArray.toInt(args[0])) ?: 0)
+                    "skip" -> true to (dis?.skip(VmArray.toLong(args[0])) ?: 0L)
+                    "available" -> true to (dis?.available() ?: 0)
+                    "readByte" -> true to (dis?.readByte()?.toInt() ?: 0)
+                    "readUnsignedByte" -> true to (dis?.readUnsignedByte() ?: 0)
+                    "readShort" -> true to (dis?.readShort()?.toInt() ?: 0)
+                    "readUnsignedShort" -> true to (dis?.readUnsignedShort() ?: 0)
+                    "readChar" -> true to (dis?.readChar()?.code ?: 0)
+                    "readInt" -> true to (dis?.readInt() ?: 0)
+                    "readLong" -> true to (dis?.readLong() ?: 0L)
+                    "readFloat" -> true to (dis?.readFloat() ?: 0f)
+                    "readDouble" -> true to (dis?.readDouble() ?: 0.0)
+                    "readBoolean" -> true to (if (dis?.readBoolean() == true) 1 else 0)
+                    "readUTF" -> true to (dis?.readUTF() ?: "")
+                    "mark" -> { dis?.mark(VmArray.toInt(args[0])); true to Unit }
+                    "reset" -> { dis?.reset(); true to Unit }
+                    "close" -> { dis?.close(); true to Unit }
+                    else -> false to null
                 }
-                "skipBytes" -> true to (dis?.skipBytes(VmArray.toInt(args[0])) ?: 0)
-                "skip" -> true to (dis?.skip(VmArray.toLong(args[0])) ?: 0L)
-                "available" -> true to (dis?.available() ?: 0)
-                "readByte" -> true to (dis?.readByte()?.toInt() ?: 0)
-                "readUnsignedByte" -> true to (dis?.readUnsignedByte() ?: 0)
-                "readShort" -> true to (dis?.readShort()?.toInt() ?: 0)
-                "readUnsignedShort" -> true to (dis?.readUnsignedShort() ?: 0)
-                "readChar" -> true to (dis?.readChar()?.code ?: 0)
-                "readInt" -> true to (dis?.readInt() ?: 0)
-                "readLong" -> true to (dis?.readLong() ?: 0L)
-                "readFloat" -> true to (dis?.readFloat() ?: 0f)
-                "readDouble" -> true to (dis?.readDouble() ?: 0.0)
-                "readBoolean" -> true to (if (dis?.readBoolean() == true) 1 else 0)
-                "readUTF" -> true to (dis?.readUTF() ?: "")
-                "mark" -> { dis?.mark(VmArray.toInt(args[0])); true to Unit }
-                "reset" -> { dis?.reset(); true to Unit }
-                "close" -> { dis?.close(); true to Unit }
-                else -> false to null
+            } catch (_: EOFException) {
+                throw VmThrownException(VmObject("java/io/EOFException", hashMapOf("detailMessage" to "End of stream")))
+            } catch (e: IOException) {
+                throw VmThrownException(VmObject("java/io/IOException", hashMapOf("detailMessage" to (e.message ?: "IO error"))))
             }
         }
 
@@ -2071,12 +2130,42 @@ class MidpRuntime(
         }
 
         if (owner == "javax/microedition/media/Player") {
+            val pObj = receiver as? VmObject
             return when (name) {
-                "realize", "prefetch", "start", "stop", "deallocate", "close", "setLoopCount", "addPlayerListener", "removePlayerListener" -> true to Unit
+                "realize" -> { pObj?.fields?.set("_state", 200); true to Unit }
+                "prefetch" -> { pObj?.fields?.set("_state", 300); true to Unit }
+                "start" -> {
+                    pObj?.fields?.set("_state", 400)
+                    val listener = pObj?.fields?.get("_listener") as? VmObject
+                    if (listener != null) {
+                        interpreter.launchBackground {
+                            interpreter.cooperativeSleep(120L)
+                            pObj.fields["_state"] = 300
+                            interpreter.invokeVirtualIfPresent(
+                                listener,
+                                "playerUpdate",
+                                "(Ljavax/microedition/media/Player;Ljava/lang/String;Ljava/lang/Object;)V",
+                                listOf(pObj, "endOfMedia", null)
+                            )
+                        }
+                    }
+                    true to Unit
+                }
+                "stop", "deallocate" -> { pObj?.fields?.set("_state", 300); true to Unit }
+                "close" -> { pObj?.fields?.set("_state", 0); true to Unit }
+                "setLoopCount", "removePlayerListener" -> true to Unit
+                "addPlayerListener" -> {
+                    (args.firstOrNull() as? VmObject)?.let { pObj?.fields?.set("_listener", it) }
+                    true to Unit
+                }
                 "setMediaTime" -> true to 0L
                 "getMediaTime" -> true to 0L
-                "getState" -> true to 300
+                "getDuration" -> true to 1_000_000L
+                "getState" -> true to (pObj?.fields?.get("_state") as? Int ?: 300)
                 "getControl" -> true to VmObject("javax/microedition/media/control/VolumeControl")
+                "getControls" -> true to VmArray.references("javax/microedition/media/Control", 1).apply {
+                    setAt(0, VmObject("javax/microedition/media/control/VolumeControl"))
+                }
                 else -> false to null
             }
         }
@@ -2086,6 +2175,7 @@ class MidpRuntime(
                 "setLevel" -> true to VmArray.toInt(args[0])
                 "getLevel" -> true to 80
                 "setMute" -> true to Unit
+                "isMuted" -> true to 0
                 else -> false to null
             }
         }

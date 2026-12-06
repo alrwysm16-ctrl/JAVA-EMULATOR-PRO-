@@ -15,6 +15,11 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,9 +40,13 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.GameCategory
 import com.example.data.GameEntity
+import com.example.j2me.parser.CompatibilityStatus
+import com.example.j2me.parser.JarCompatibilityReport
 import com.example.ui.AppStrings
+import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.RetroGold
 import java.io.File
 
@@ -377,10 +386,17 @@ fun GameInfoDialog(
     strings: AppStrings,
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
-    onChangeCover: (() -> Unit)? = null
+    onChangeCover: (() -> Unit)? = null,
+    onInspectCompatibility: (suspend (GameEntity) -> JarCompatibilityReport?)? = null
 ) {
     val ar = strings.isArabic
     val catLabel = runCatching { GameCategory.valueOf(game.category).label(ar) }.getOrDefault(game.category)
+    var compat by remember(game.id) { mutableStateOf<JarCompatibilityReport?>(null) }
+    LaunchedEffect(game.id) {
+        if (onInspectCompatibility != null) {
+            compat = onInspectCompatibility(game)
+        }
+    }
     Dialog(onDismissRequest = onDismiss) {
         NeonCard(
             accentColor = Color(game.accentColorHex),
@@ -406,6 +422,32 @@ fun GameInfoDialog(
             InfoRow(if (ar) "دقة الشاشة" else "Resolution", game.resolutionText)
             InfoRow(if (ar) "الحجم" else "Size", "${(game.fileSizeBytes / 1024f).toInt()} KB")
             InfoRow(if (ar) "المصدر" else "Source", if (game.isBuiltIn) (if (ar) "مدمجة (Homebrew)" else "Built-in Homebrew") else (if (ar) "محلية (JAR)" else "Local JAR"))
+            compat?.let { rep ->
+                Spacer(Modifier.height(8.dp))
+                val statusColor = when (rep.status) {
+                    CompatibilityStatus.FULL -> NeonEmerald
+                    CompatibilityStatus.PARTIAL -> RetroGold
+                    CompatibilityStatus.UNSUPPORTED -> CoralAlert
+                }
+                InfoRow(if (ar) "حالة التوافق" else "Compatibility", if (ar) rep.status.ar else rep.status.en)
+                if (rep.usesM3g) {
+                    InfoRow("JSR-184 M3G 3D", if (ar) "مدعوم (OpenGL ES 2.0)" else "Supported (OpenGL ES 2.0)")
+                }
+                if (rep.detectedApis.isNotEmpty()) {
+                    Text(
+                        text = rep.detectedApis.joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor
+                    )
+                }
+                if (rep.unsupportedApis.isNotEmpty()) {
+                    Text(
+                        text = (if (ar) "غير مدعوم: " else "Unsupported: ") + rep.unsupportedApis.joinToString(", "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CoralAlert
+                    )
+                }
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 if (onChangeCover != null) {

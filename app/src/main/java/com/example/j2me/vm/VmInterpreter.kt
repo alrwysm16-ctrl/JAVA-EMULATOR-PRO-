@@ -35,30 +35,36 @@ class VmInterpreter(
 
     fun startEventLoop() {
         vmScope.launch {
-            for (task in eventChannel) {
-                if (isStopped) break
-                waitIfPaused()
-                try {
-                    task()
-                } catch (_: VmStoppedException) {
-                    break
-                } catch (t: Throwable) {
-                    reportVmException(t)
+            try {
+                for (task in eventChannel) {
+                    if (isStopped) break
+                    waitIfPaused()
+                    try {
+                        task()
+                    } catch (_: VmStoppedException) {
+                        break
+                    } catch (t: Throwable) {
+                        reportVmException(t)
+                    }
                 }
+            } catch (_: VmStoppedException) {
             }
         }
         vmScope.launch {
-            for (unit in repaintSignal) {
-                if (isStopped) break
-                waitIfPaused()
-                try {
-                    runtime.dispatchRepaint()
-                } catch (_: VmStoppedException) {
-                    break
-                } catch (t: Throwable) {
-                    reportVmException(t)
+            try {
+                for (unit in repaintSignal) {
+                    if (isStopped) break
+                    waitIfPaused()
+                    try {
+                        runtime.dispatchRepaint()
+                    } catch (_: VmStoppedException) {
+                        break
+                    } catch (t: Throwable) {
+                        reportVmException(t)
+                    }
+                    delay(16L) // Cap repaint coalescing to ~60Hz max
                 }
-                delay(16L) // Cap repaint coalescing to ~60Hz max
+            } catch (_: VmStoppedException) {
             }
         }
     }
@@ -254,6 +260,36 @@ class VmInterpreter(
         "java/lang/Error" -> "java/lang/Throwable"
         "java/lang/Throwable" -> "java/lang/Object"
         "javax/microedition/midlet/MIDlet" -> "java/lang/Object"
+        // JSR-184 M3G hierarchy
+        "javax/microedition/m3g/Object3D",
+        "javax/microedition/m3g/Transform",
+        "javax/microedition/m3g/Graphics3D",
+        "javax/microedition/m3g/Loader",
+        "javax/microedition/m3g/RayIntersection" -> "java/lang/Object"
+        "javax/microedition/m3g/AnimationController",
+        "javax/microedition/m3g/AnimationTrack",
+        "javax/microedition/m3g/KeyframeSequence",
+        "javax/microedition/m3g/Background",
+        "javax/microedition/m3g/Appearance",
+        "javax/microedition/m3g/Material",
+        "javax/microedition/m3g/PolygonMode",
+        "javax/microedition/m3g/CompositingMode",
+        "javax/microedition/m3g/Fog",
+        "javax/microedition/m3g/Image2D",
+        "javax/microedition/m3g/VertexArray",
+        "javax/microedition/m3g/VertexBuffer",
+        "javax/microedition/m3g/IndexBuffer",
+        "javax/microedition/m3g/Transformable" -> "javax/microedition/m3g/Object3D"
+        "javax/microedition/m3g/TriangleStripArray" -> "javax/microedition/m3g/IndexBuffer"
+        "javax/microedition/m3g/Texture2D",
+        "javax/microedition/m3g/Node" -> "javax/microedition/m3g/Transformable"
+        "javax/microedition/m3g/Group",
+        "javax/microedition/m3g/Camera",
+        "javax/microedition/m3g/Light",
+        "javax/microedition/m3g/Mesh",
+        "javax/microedition/m3g/Sprite3D" -> "javax/microedition/m3g/Node"
+        "javax/microedition/m3g/World" -> "javax/microedition/m3g/Group"
+        "javax/microedition/m3g/SkinnedMesh" -> "javax/microedition/m3g/Mesh"
         else -> if (name != "java/lang/Object") "java/lang/Object" else null
     }
 
@@ -702,7 +738,10 @@ class VmInterpreter(
                     0xB2 -> {
                         val (owner, fname, fdesc) = cf.getMemberRef(readU2())
                         val targetCf = findStaticFieldOwner(owner, fname)
-                        push(targetCf?.staticFields?.get(fname) ?: defaultFieldValue(fdesc))
+                        val resolved = targetCf?.staticFields?.get(fname)
+                            ?: runtime.resolveBuiltInStaticField(owner, fname)
+                            ?: defaultFieldValue(fdesc)
+                        push(resolved)
                     }
                     0xB3 -> {
                         val (owner, fname, _) = cf.getMemberRef(readU2())

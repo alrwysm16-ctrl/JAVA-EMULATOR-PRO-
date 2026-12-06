@@ -104,8 +104,7 @@ class J2meEngine(private val context: Context) {
                 val targetH = overrideHeight ?: pkg.manifest.screenHeight
 
                 val blockingApis = pkg.compatibility.unsupportedApis.filter {
-                    it.contains("M3G", ignoreCase = true) ||
-                        it.contains("Mascot", ignoreCase = true) ||
+                    it.contains("Mascot", ignoreCase = true) ||
                         it.contains("Missing MIDlet", ignoreCase = true)
                 }
                 if (blockingApis.isNotEmpty()) {
