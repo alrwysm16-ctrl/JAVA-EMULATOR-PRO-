@@ -1,0 +1,50 @@
+package com.example
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import com.example.ui.MainAppShell
+import com.example.ui.MainViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val incomingUri: Uri? = if (intent?.action == Intent.ACTION_VIEW) intent.data else null
+
+        setContent {
+            MainAppShell(
+                viewModel = viewModel,
+                initialIncomingUri = incomingUri
+            )
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handled = viewModel.gamepadManager.handleKeyEvent(
+            event = event,
+            onJ2meKeyDown = { code -> viewModel.engine.sendKeyDown(code) },
+            onJ2meKeyUp = { code -> viewModel.engine.sendKeyUp(code) }
+        )
+        return if (handled) true else super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val handled = viewModel.gamepadManager.handleMotionEvent(
+            event = ev,
+            onJ2meKeyDown = { code -> viewModel.engine.sendKeyDown(code) },
+            onJ2meKeyUp = { code -> viewModel.engine.sendKeyUp(code) }
+        )
+        return if (handled) true else super.dispatchGenericMotionEvent(ev)
+    }
+}

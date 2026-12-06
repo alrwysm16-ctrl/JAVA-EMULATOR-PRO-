@@ -1,0 +1,528 @@
+package com.example.ui.screens
+
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ControllerMode
+import com.example.data.ScalingMode
+import com.example.j2me.engine.EmulatorSessionState
+import com.example.ui.AppStrings
+import com.example.ui.MainViewModel
+import com.example.ui.components.AssistBadge
+import com.example.ui.components.NeonCard
+import com.example.ui.components.VirtualControllerOverlay
+import com.example.ui.theme.CoralAlert
+import com.example.ui.theme.CyberCyan
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.RetroGold
+
+@Composable
+fun PlayerScreen(
+    viewModel: MainViewModel,
+    strings: AppStrings,
+    onExitPlayer: () -> Unit,
+    onOpenCustomizeControls: (gameId: String) -> Unit
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val view = LocalView.current
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    val session by viewModel.sessionState.collectAsStateWithLifecycle()
+    val frameBitmap by viewModel.frameBitmap.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val activeGame by viewModel.activeGame.collectAsStateWithLifecycle()
+    val gamepadState by viewModel.gamepadState.collectAsStateWithLifecycle()
+    val layoutsMap by viewModel.customLayoutsMap.collectAsStateWithLifecycle()
+
+    var isFullscreen by remember { mutableStateOf(false) }
+    var showQuickMenu by remember { mutableStateOf(false) }
+    var zoomFactor by remember { mutableFloatStateOf(1.0f) }
+    var localScaling by remember(settings.scalingMode) { mutableStateOf(settings.scalingMode) }
+    var localSmooth by remember(settings.smoothScaling) { mutableStateOf(settings.smoothScaling) }
+    var localScanlines by remember(settings.scanlines) { mutableStateOf(settings.scanlines) }
+    var localCrt by remember(settings.crtFilter) { mutableStateOf(settings.crtFilter) }
+    var activeMode by remember(settings.controllerMode) { mutableStateOf(settings.controllerMode) }
+
+    val hasPhysicalGamepad = gamepadState.connectedDevices.isNotEmpty()
+    val showVirtualButtons = !(settings.hideVirtualOnGamepad && hasPhysicalGamepad)
+
+    val buttons = remember(activeGame?.id, activeMode, isLandscape, layoutsMap) {
+        viewModel.getLayoutFor(activeGame?.id ?: "global", activeMode, isLandscape)
+    }
+
+    // Immersive fullscreen handling + restore orientation on exit
+    DisposableEffect(isFullscreen) {
+        if (activity != null) {
+            val controller = WindowCompat.getInsetsController(activity.window, view)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (isFullscreen) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {}
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            if (activity != null) {
+                WindowCompat.getInsetsController(activity.window, view).show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    BackHandler {
+        if (showQuickMenu) {
+            showQuickMenu = false
+        } else {
+            viewModel.stopAndCloseGame()
+            onExitPlayer()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF04020A))
+            .then(if (!isFullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier)
+            .testTag("player_screen")
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Control Strip (hidden in Fullscreen unless menu opened)
+            if (!isFullscreen) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xCC110924))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = {
+                        viewModel.stopAndCloseGame()
+                        onExitPlayer()
+                    }, modifier = Modifier.testTag("player_close_btn")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close Game", tint = Color.White)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = activeGame?.title ?: (session as? EmulatorSessionState.Running)?.gameTitle ?: "J2ME",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        val running = session as? EmulatorSessionState.Running
+                        if (running != null && settings.showFpsCounter) {
+                            Text(
+                                text = "${running.screenWidth}×${running.screenHeight} • ${running.realFps} FPS" +
+                                    if (running.isPaused) " • PAUSED" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = if (running.isPaused) RetroGold else CyberCyan
+                            )
+                        }
+                    }
+                    val isPaused = (session as? EmulatorSessionState.Running)?.isPaused == true
+                    IconButton(
+                        onClick = { if (isPaused) viewModel.engine.resume() else viewModel.engine.pause() },
+                        modifier = Modifier.testTag("player_pause_btn")
+                    ) {
+                        Icon(
+                            if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                            contentDescription = "Pause/Resume",
+                            tint = RetroGold
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            activity?.requestedOrientation = if (isLandscape) {
+                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                        },
+                        modifier = Modifier.testTag("player_rotate_btn")
+                    ) {
+                        Icon(Icons.Filled.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
+                    }
+                    IconButton(
+                        onClick = { isFullscreen = !isFullscreen },
+                        modifier = Modifier.testTag("player_fullscreen_btn")
+                    ) {
+                        Icon(Icons.Filled.Fullscreen, contentDescription = "Fullscreen", tint = CyberCyan)
+                    }
+                    IconButton(
+                        onClick = { showQuickMenu = true },
+                        modifier = Modifier.testTag("player_menu_btn")
+                    ) {
+                        Icon(Icons.Filled.Tune, contentDescription = "Game Menu", tint = Color.White)
+                    }
+                }
+            }
+
+            // Main Viewport + Virtual Controls
+            if (!isLandscape) {
+                // Portrait: J2ME Screen on top (unobstructed!), Virtual Controller cleanly below!
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.48f)
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    J2meDisplayViewport(
+                        frameBitmap = frameBitmap,
+                        session = session,
+                        scalingMode = localScaling,
+                        smoothScaling = localSmooth,
+                        scanlines = localScanlines,
+                        crtFilter = localCrt,
+                        zoomFactor = zoomFactor,
+                        strings = strings,
+                        onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
+                        onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
+                        onRetry = { viewModel.engine.restart() }
+                    )
+                }
+
+                if (showVirtualButtons) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(0.52f)
+                            .background(Color(0x660D061B))
+                    ) {
+                        VirtualControllerOverlay(
+                            buttons = buttons,
+                            globalOpacity = settings.virtualOpacity,
+                            globalScale = settings.virtualScale,
+                            onKeyDown = { viewModel.engine.sendKeyDown(it) },
+                            onKeyUp = { viewModel.engine.sendKeyUp(it) },
+                            onPauseRequested = { showQuickMenu = true }
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AssistBadge(
+                            text = if (strings.isArabic) "وضع يد التحكم Gamepad نشط" else "Gamepad Mode Active",
+                            color = CyberCyan
+                        )
+                    }
+                }
+            } else {
+                // Landscape: Full-height centered J2ME screen with translucent left/right controls
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = if (showVirtualButtons) 84.dp else 16.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        J2meDisplayViewport(
+                            frameBitmap = frameBitmap,
+                            session = session,
+                            scalingMode = localScaling,
+                            smoothScaling = localSmooth,
+                            scanlines = localScanlines,
+                            crtFilter = localCrt,
+                            zoomFactor = zoomFactor,
+                            strings = strings,
+                            onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
+                            onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
+                            onRetry = { viewModel.engine.restart() }
+                        )
+                    }
+                    if (showVirtualButtons) {
+                        VirtualControllerOverlay(
+                            buttons = buttons,
+                            globalOpacity = settings.virtualOpacity,
+                            globalScale = settings.virtualScale,
+                            onKeyDown = { viewModel.engine.sendKeyDown(it) },
+                            onKeyUp = { viewModel.engine.sendKeyUp(it) },
+                            onPauseRequested = { showQuickMenu = true }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Floating quick exit fullscreen / menu pill in fullscreen mode
+        if (isFullscreen) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SmallFloatingActionButton(
+                    onClick = { isFullscreen = false },
+                    containerColor = Color(0xAA16092B),
+                    contentColor = CyberCyan
+                ) {
+                    Icon(Icons.Filled.FullscreenExit, contentDescription = "Exit Fullscreen")
+                }
+                SmallFloatingActionButton(
+                    onClick = { showQuickMenu = true },
+                    containerColor = Color(0xAA16092B),
+                    contentColor = Color.White
+                ) {
+                    Icon(Icons.Filled.Tune, contentDescription = "Menu")
+                }
+            }
+        }
+    }
+
+    // In-Game Pause / Options Drawer Modal
+    if (showQuickMenu) {
+        AlertDialog(
+            onDismissRequest = { showQuickMenu = false },
+            title = { Text(if (strings.isArabic) "قائمة المشغل" else "Player Menu", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = { viewModel.engine.restart(); showQuickMenu = false }, modifier = Modifier.weight(1f)) {
+                            Text(if (strings.isArabic) "إعادة تشغيل" else "Restart", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = { viewModel.captureScreenshot(); showQuickMenu = false }, modifier = Modifier.weight(1f)) {
+                            Text(if (strings.isArabic) "لقطة شاشة" else "Shot", maxLines = 1)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                val ok = viewModel.engine.saveStateToFile(1)
+                                viewModel.showMessage(if (ok) (if (strings.isArabic) "تم حفظ الحالة" else "State Saved") else "Save failed")
+                                showQuickMenu = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (strings.isArabic) "حفظ الحالة" else "Save State", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val ok = viewModel.engine.loadStateFromFile(1)
+                                viewModel.showMessage(if (ok) (if (strings.isArabic) "تم تحميل الحالة" else "State Loaded") else (if (strings.isArabic) "لا توجد حالة محفوظة" else "No saved state"))
+                                showQuickMenu = false
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (strings.isArabic) "تحميل الحالة" else "Load State", maxLines = 1)
+                        }
+                    }
+                    HorizontalDivider()
+                    Text(if (strings.isArabic) "وضع التحكم" else "Controller Mode", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(ControllerMode.GAMEPAD, ControllerMode.NOKIA_CLASSIC, ControllerMode.TOUCH_CONTROLLER).forEach { mode ->
+                            FilterChip(
+                                selected = activeMode == mode,
+                                onClick = { activeMode = mode },
+                                label = { Text(mode.label(strings.isArabic), maxLines = 1) }
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (strings.isArabic) "تدوير / تكبير (${(zoomFactor * 100).toInt()}%)" else "Zoom (${(zoomFactor * 100).toInt()}%)")
+                        Row {
+                            IconButton(onClick = { zoomFactor = (zoomFactor - 0.1f).coerceAtLeast(0.7f) }) {
+                                Icon(Icons.Filled.ZoomOut, contentDescription = "Zoom Out")
+                            }
+                            IconButton(onClick = { zoomFactor = (zoomFactor + 0.1f).coerceAtMost(1.4f) }) {
+                                Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom In")
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = !localSmooth, onClick = { localSmooth = false }, label = { Text("Pixel Perfect") })
+                        FilterChip(selected = localScanlines, onClick = { localScanlines = !localScanlines }, label = { Text("Scanlines") })
+                        FilterChip(selected = localCrt, onClick = { localCrt = !localCrt }, label = { Text("CRT") })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = settings.soundEnabled,
+                            onClick = { viewModel.updateSettings { it.copy(soundEnabled = !it.soundEnabled) } },
+                            label = { Text(if (strings.isArabic) "الصوت" else "Sound") }
+                        )
+                        FilterChip(
+                            selected = settings.musicEnabled,
+                            onClick = { viewModel.updateSettings { it.copy(musicEnabled = !it.musicEnabled) } },
+                            label = { Text(if (strings.isArabic) "الموسيقى" else "Music") }
+                        )
+                        FilterChip(
+                            selected = localScaling == ScalingMode.STRETCH_FULL,
+                            onClick = {
+                                localScaling = if (localScaling == ScalingMode.STRETCH_FULL) ScalingMode.KEEP_ASPECT else ScalingMode.STRETCH_FULL
+                            },
+                            label = { Text(if (strings.isArabic) "نسبة العرض" else "Aspect") }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showQuickMenu = false
+                            onOpenCustomizeControls(activeGame?.id ?: "global")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(strings.customizeControls)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showQuickMenu = false }) {
+                    Text(if (strings.isArabic) "استئناف اللعب" else "Resume")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showQuickMenu = false
+                    viewModel.stopAndCloseGame()
+                    onExitPlayer()
+                }) {
+                    Text(if (strings.isArabic) "إغلاق اللعبة" else "Exit Game", color = CoralAlert)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun J2meDisplayViewport(
+    frameBitmap: android.graphics.Bitmap?,
+    session: EmulatorSessionState,
+    scalingMode: ScalingMode,
+    smoothScaling: Boolean,
+    scanlines: Boolean,
+    crtFilter: Boolean,
+    zoomFactor: Float,
+    strings: AppStrings,
+    onPointerDown: (Int, Int) -> Unit,
+    onPointerUp: (Int, Int) -> Unit,
+    onRetry: () -> Unit
+) {
+    val shape = RoundedCornerShape(if (crtFilter) 24.dp else 12.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxSize(zoomFactor.coerceIn(0.7f, 1.0f))
+            .clip(shape)
+            .background(Color.Black)
+            .border(1.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.85f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        when (session) {
+            is EmulatorSessionState.Loading -> {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = CyberCyan)
+                    Spacer(Modifier.height(10.dp))
+                    Text(if (strings.isArabic) "جاري تشغيل محرك الجافا..." else "Booting J2ME VM...", color = Color.White)
+                }
+            }
+            is EmulatorSessionState.Error -> {
+                NeonCard(modifier = Modifier.padding(16.dp), accentColor = CoralAlert) {
+                    Text(if (strings.isArabic) "خطأ في تشغيل اللعبة" else "MIDlet Runtime Error", color = CoralAlert, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text(session.message, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(10.dp))
+                    Button(onClick = onRetry) { Text(if (strings.isArabic) "إعادة المحاولة" else "Retry") }
+                }
+            }
+            else -> {
+                if (frameBitmap != null) {
+                    val contentScale = when (scalingMode) {
+                        ScalingMode.STRETCH_FULL -> ContentScale.FillBounds
+                        ScalingMode.KEEP_ASPECT -> ContentScale.Fit
+                        ScalingMode.PIXEL_PERFECT -> ContentScale.Fit
+                    }
+                    val filterQuality = if (smoothScaling) FilterQuality.Medium else FilterQuality.None
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                        val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                        Image(
+                            bitmap = frameBitmap.asImageBitmap(),
+                            contentDescription = "J2ME Game Screen",
+                            contentScale = contentScale,
+                            filterQuality = filterQuality,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(frameBitmap.width, frameBitmap.height) {
+                                    detectTapGestures(
+                                        onPress = { offset ->
+                                            val jx = ((offset.x / boxW) * frameBitmap.width).toInt().coerceIn(0, frameBitmap.width - 1)
+                                            val jy = ((offset.y / boxH) * frameBitmap.height).toInt().coerceIn(0, frameBitmap.height - 1)
+                                            onPointerDown(jx, jy)
+                                            tryAwaitRelease()
+                                            onPointerUp(jx, jy)
+                                        }
+                                    )
+                                }
+                        )
+                    }
+                } else {
+                    Text("Initializing Display...", color = CyberCyan)
+                }
+            }
+        }
+
+        // Optional Retro Scanlines & CRT Vignette Overlay
+        if (scanlines || crtFilter) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (scanlines) {
+                    var y = 0f
+                    while (y < size.height) {
+                        drawLine(
+                            color = Color.Black.copy(alpha = 0.20f),
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = 1.5f
+                        )
+                        y += 5f
+                    }
+                }
+                if (crtFilter) {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
+                            radius = size.maxDimension * 0.72f
+                        )
+                    )
+                }
+            }
+        }
+    }
+}

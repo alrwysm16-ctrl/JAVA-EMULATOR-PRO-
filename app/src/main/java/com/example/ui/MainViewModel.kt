@@ -1,0 +1,570 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.JavaEmulatorApplication
+import com.example.data.AppLanguage
+import com.example.data.ControllerMode
+import com.example.data.EmulatorRepository
+import com.example.data.EmulatorSettings
+import com.example.data.ExternalSiteEntity
+import com.example.data.GameCategory
+import com.example.data.GameEntity
+import com.example.data.ImportResult
+import com.example.data.OnlineCatalogItem
+import com.example.data.ScalingMode
+import com.example.data.SettingsDataStore
+import com.example.data.StorageStats
+import com.example.data.UiThemePalette
+import com.example.data.VirtualButtonId
+import com.example.data.VirtualButtonLayout
+import com.example.gamepad.GamepadControllerManager
+import com.example.gamepad.GamepadLiveState
+import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.J2meEngine
+import com.example.j2me.parser.JarPackageParser
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+enum class GameSortOrder(val ar: String, val en: String) {
+    ALPHABETICAL("أبجدي", "Alphabetical"),
+    LAST_PLAYED("آخر تشغيل", "Last Played"),
+    FILE_SIZE("حجم الملف", "File Size")
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as JavaEmulatorApplication
+    val repository: EmulatorRepository = app.repository
+    val settingsStore: SettingsDataStore = app.settingsStore
+    val engine: J2meEngine = app.engine
+    val gamepadManager: GamepadControllerManager = app.gamepadManager
+
+    val settings: StateFlow<EmulatorSettings> = settingsStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, EmulatorSettings())
+
+    val allGames: StateFlow<List<GameEntity>> = repository.allGames
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val downloadSites: StateFlow<List<ExternalSiteEntity>> = repository.downloadSites
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val onlineSites: StateFlow<List<ExternalSiteEntity>> = repository.onlineSites
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val onlineCatalog: StateFlow<List<OnlineCatalogItem>> = repository.onlineCatalog
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val searchHistory: StateFlow<List<String>> = settingsStore.searchHistoryFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val sessionState: StateFlow<EmulatorSessionState> = engine.sessionState
+    val frameBitmap: StateFlow<Bitmap?> = engine.frameBitmap
+    val gamepadState: StateFlow<GamepadLiveState> = gamepadManager.liveState
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _selectedCategory = MutableStateFlow<String?>(null)
+    val selectedCategory: StateFlow<String?> = _selectedCategory.asStateFlow()
+
+    private val _sortOrder = MutableStateFlow(GameSortOrder.LAST_PLAYED)
+    val sortOrder: StateFlow<GameSortOrder> = _sortOrder.asStateFlow()
+
+    private val _activeGame = MutableStateFlow<GameEntity?>(null)
+    val activeGame: StateFlow<GameEntity?> = _activeGame.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val _storageStats = MutableStateFlow(StorageStats(0, 0, 0, 0))
+    val storageStats: StateFlow<StorageStats> = _storageStats.asStateFlow()
+
+    private val _customLayoutsMap = MutableStateFlow<Map<String, List<VirtualButtonLayout>>>(emptyMap())
+    val customLayoutsMap: StateFlow<Map<String, List<VirtualButtonLayout>>> = _customLayoutsMap.asStateFlow()
+
+    private val _showWelcomeDialog = MutableStateFlow(false)
+    val showWelcomeDialog: StateFlow<Boolean> = _showWelcomeDialog.asStateFlow()
+
+    private val _pendingJadAttrs = MutableStateFlow<Map<String, String>>(emptyMap())
+    val pendingJadAttrs: StateFlow<Map<String, String>> = _pendingJadAttrs.asStateFlow()
+
+    val filteredGames: StateFlow<List<GameEntity>> = combine(
+        allGames,
+        searchQuery,
+        selectedCategory,
+        sortOrder
+    ) { games, query, cat, sort ->
+        val q = query.trim().lowercase()
+        val filtered = games.filter { g ->
+            val matchesCat = cat == null || g.category == cat
+            val matchesQuery = q.isEmpty() ||
+                g.title.lowercase().contains(q) ||
+                g.developer.lowercase().contains(q) ||
+                g.category.lowercase().contains(q) ||
+                g.descriptionAr.lowercase().contains(q) ||
+                g.descriptionEn.lowercase().contains(q)
+            matchesCat && matchesQuery
+        }
+        when (sort) {
+            GameSortOrder.ALPHABETICAL -> filtered.sortedBy { it.title.lowercase() }
+            GameSortOrder.LAST_PLAYED -> filtered.sortedWith(compareByDescending<GameEntity> { it.lastPlayedAt }.thenByDescending { it.playCount })
+            GameSortOrder.FILE_SIZE -> filtered.sortedByDescending { it.fileSizeBytes }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        viewModelScope.launch {
+            repository.ensureSeeded()
+            refreshStorageStats()
+            settingsStore.settingsFlow.collect { s ->
+                engine.soundEnabled = s.soundEnabled
+                engine.musicEnabled = s.musicEnabled
+                engine.volumePercent = s.volumePercent
+                engine.vibrationEnabled = s.vibrationEnabled
+                if (!s.hasSeenTelegramWelcome) {
+                    _showWelcomeDialog.value = true
+                }
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.customLayoutsRawFlow.collect { raw ->
+                _customLayoutsMap.value = parseLayoutsMap(raw)
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.gamepadMappingsRawFlow.collect { raw ->
+                gamepadManager.importMappingsJson(raw)
+            }
+        }
+    }
+
+    fun dismissWelcomeDialog() {
+        _showWelcomeDialog.value = false
+        viewModelScope.launch {
+            settingsStore.updateSettings { it.copy(hasSeenTelegramWelcome = true) }
+        }
+    }
+
+    fun reopenWelcomeDialog() {
+        _showWelcomeDialog.value = true
+    }
+
+    fun showMessage(msg: String) {
+        _toastMessage.value = msg
+    }
+
+    fun clearMessage() {
+        _toastMessage.value = null
+    }
+
+    fun setSearchQuery(q: String) {
+        _searchQuery.value = q
+    }
+
+    fun commitSearchQuery(q: String) {
+        viewModelScope.launch { settingsStore.addSearchQuery(q) }
+    }
+
+    fun clearSearchHistory() {
+        viewModelScope.launch { settingsStore.clearSearchHistory() }
+    }
+
+    fun setCategoryFilter(cat: String?) {
+        _selectedCategory.value = cat
+    }
+
+    fun setSortOrder(order: GameSortOrder) {
+        _sortOrder.value = order
+    }
+
+    fun launchGame(game: GameEntity, customWidth: Int? = null, customHeight: Int? = null) {
+        viewModelScope.launch {
+            val bytes = repository.loadJarBytesForGame(game)
+            if (bytes == null) {
+                showMessage(if (settings.value.language == AppLanguage.AR) "تعذر العثور على ملف اللعبة" else "Game JAR file not found")
+                return@launch
+            }
+            _activeGame.value = game
+            repository.markPlayed(game.id)
+            val s = settings.value
+            val w = customWidth ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
+            val h = customHeight ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
+            engine.startJar(
+                gameId = game.id,
+                jarBytes = bytes,
+                overrideWidth = w,
+                overrideHeight = h
+            )
+        }
+    }
+
+    fun stopAndCloseGame() {
+        engine.stop()
+        _activeGame.value = null
+    }
+
+    fun importJarUri(uri: Uri, onImported: ((GameEntity) -> Unit)? = null) {
+        viewModelScope.launch {
+            val fileName = uri.lastPathSegment?.lowercase() ?: ""
+            if (fileName.endsWith(".jad")) {
+                importJadUri(uri)
+                return@launch
+            }
+            when (val res = repository.importJarOrJadFromUri(uri, _pendingJadAttrs.value)) {
+                is ImportResult.Success -> {
+                    _pendingJadAttrs.value = emptyMap()
+                    refreshStorageStats()
+                    val ar = settings.value.language == AppLanguage.AR
+                    showMessage(if (ar) "تم استيراد: ${res.game.title}" else "Imported: ${res.game.title}")
+                    onImported?.invoke(res.game)
+                }
+                is ImportResult.Error -> showMessage(res.message)
+            }
+        }
+    }
+
+    fun importMultipleJars(uris: List<Uri>) {
+        viewModelScope.launch {
+            var ok = 0
+            for (u in uris) {
+                if (repository.importJarOrJadFromUri(u) is ImportResult.Success) ok++
+            }
+            refreshStorageStats()
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(if (ar) "تم استيراد $ok ملفات بنجاح" else "Successfully imported $ok games")
+        }
+    }
+
+    fun importJadUri(uri: Uri) {
+        viewModelScope.launch {
+            val text = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+            if (text.isNullOrBlank()) {
+                showMessage("Failed to read JAD descriptor")
+                return@launch
+            }
+            val map = JarPackageParser.parseJadText(text)
+            _pendingJadAttrs.value = map
+            val name = map["MIDlet-Name"] ?: "Game"
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(
+                if (ar) "تمت قراءة JAD ($name). اختر ملف JAR المطابق للاستيراد."
+                else "Parsed JAD ($name). Now select the matching .JAR file."
+            )
+        }
+    }
+
+    fun updateCover(gameId: String, uri: Uri) {
+        viewModelScope.launch {
+            if (repository.updateGameCoverFromUri(gameId, uri)) {
+                refreshStorageStats()
+                val ar = settings.value.language == AppLanguage.AR
+                showMessage(if (ar) "تم تحديث صورة الغلاف" else "Cover updated")
+            }
+        }
+    }
+
+    fun toggleFavorite(game: GameEntity) {
+        viewModelScope.launch { repository.toggleFavorite(game.id, game.isFavorite) }
+    }
+
+    fun toggleOnlineFavorite(item: OnlineCatalogItem) {
+        viewModelScope.launch { repository.toggleOnlineFavorite(item.id, item.isFavorite) }
+    }
+
+    fun renameGame(game: GameEntity, newTitle: String) {
+        viewModelScope.launch { repository.renameGame(game.id, newTitle) }
+    }
+
+    fun deleteGame(game: GameEntity) {
+        viewModelScope.launch {
+            repository.deleteGame(game.id)
+            refreshStorageStats()
+        }
+    }
+
+    fun saveSite(
+        existingId: String?,
+        name: String,
+        url: String,
+        descAr: String,
+        descEn: String,
+        gameTypes: String,
+        section: String
+    ) {
+        viewModelScope.launch {
+            val safeUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+            repository.upsertSite(
+                ExternalSiteEntity(
+                    id = existingId ?: "site_${UUID.randomUUID().toString().take(8)}",
+                    name = name.trim(),
+                    url = safeUrl.trim(),
+                    descriptionAr = descAr.trim(),
+                    descriptionEn = descEn.trim().ifBlank { descAr.trim() },
+                    gameTypes = gameTypes.trim().ifBlank { "J2ME • JAR" },
+                    section = section,
+                    isBuiltIn = false
+                )
+            )
+        }
+    }
+
+    fun deleteSite(id: String) {
+        viewModelScope.launch { repository.deleteSite(id) }
+    }
+
+    fun updateSettings(transform: (EmulatorSettings) -> EmulatorSettings) {
+        viewModelScope.launch { settingsStore.updateSettings(transform) }
+    }
+
+    fun resetSettings() {
+        viewModelScope.launch {
+            settingsStore.resetDefaults()
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(if (ar) "تمت إعادة ضبط الإعدادات" else "Settings reset to defaults")
+        }
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch { _storageStats.value = repository.computeStorageStats() }
+    }
+
+    fun clearGameSavesAndCache() {
+        viewModelScope.launch {
+            repository.clearRmsAndSaveStates()
+            refreshStorageStats()
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(if (ar) "تم مسح بيانات الحفظ والمحاكاة المؤقتة" else "Cleared RMS & save states")
+        }
+    }
+
+    fun exportBackupToUri(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val json = repository.exportFullBackupJson()
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+            }.onSuccess {
+                val ar = settings.value.language == AppLanguage.AR
+                showMessage(if (ar) "تم تصدير النسخة الاحتياطية بنجاح" else "Backup exported successfully")
+            }.onFailure {
+                showMessage(it.message ?: "Export failed")
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val text = runCatching {
+                app.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+            val ok = text != null && repository.importFullBackupJson(text)
+            refreshStorageStats()
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(
+                if (ok) (if (ar) "تمت استعادة النسخة الاحتياطية" else "Backup restored")
+                else (if (ar) "ملف النسخة الاحتياطية غير صالح" else "Invalid backup file")
+            )
+        }
+    }
+
+    fun captureScreenshot(): String? {
+        val bmp = frameBitmap.value ?: return null
+        val game = _activeGame.value
+        val dir = File(app.filesDir, "screenshots").apply { mkdirs() }
+        val file = File(dir, "${game?.id ?: "shot"}_${System.currentTimeMillis()}.png")
+        return runCatching {
+            file.outputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(if (ar) "تم حفظ لقطة الشاشة: ${file.name}" else "Screenshot saved: ${file.name}")
+            file.absolutePath
+        }.getOrNull()
+    }
+
+    fun getLayoutFor(profileKey: String, mode: ControllerMode, isLandscape: Boolean): List<VirtualButtonLayout> {
+        val key = "${profileKey}_${mode.name}_${if (isLandscape) "L" else "P"}"
+        return _customLayoutsMap.value[key]
+            ?: _customLayoutsMap.value["global_${mode.name}_${if (isLandscape) "L" else "P"}"]
+            ?: defaultButtonsForMode(mode, isLandscape)
+    }
+
+    fun saveButtonLayout(
+        profileKey: String,
+        mode: ControllerMode,
+        isLandscape: Boolean,
+        buttons: List<VirtualButtonLayout>
+    ) {
+        val key = "${profileKey}_${mode.name}_${if (isLandscape) "L" else "P"}"
+        viewModelScope.launch {
+            val arr = JSONArray()
+            for (b in buttons) {
+                arr.put(JSONObject().apply {
+                    put("id", b.buttonId.name)
+                    put("x", b.xFraction.toDouble())
+                    put("y", b.yFraction.toDouble())
+                    put("scale", b.scale.toDouble())
+                    put("alpha", b.alpha.toDouble())
+                    put("color", b.colorHex)
+                    put("visible", b.visible)
+                })
+            }
+            val wrapper = JSONObject().put("buttons", arr)
+            settingsStore.saveCustomLayoutJson(key, wrapper.toString())
+        }
+    }
+
+    fun saveGamepadMapping(deviceName: String, androidKey: Int, j2meKey: Int) {
+        gamepadManager.updateButtonMapping(deviceName, androidKey, j2meKey)
+        viewModelScope.launch {
+            settingsStore.saveGamepadMappingsRaw(gamepadManager.exportMappingsJson())
+        }
+    }
+
+    fun resetGamepadMapping(deviceName: String) {
+        gamepadManager.resetMapping(deviceName)
+        viewModelScope.launch {
+            settingsStore.saveGamepadMappingsRaw(gamepadManager.exportMappingsJson())
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        }
+    }
+
+    private fun parseLayoutsMap(raw: String): Map<String, List<VirtualButtonLayout>> {
+        val result = linkedMapOf<String, List<VirtualButtonLayout>>()
+        runCatching {
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val arr = root.getJSONObject(k).optJSONArray("buttons") ?: continue
+                val list = mutableListOf<VirtualButtonLayout>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val id = runCatching { VirtualButtonId.valueOf(o.getString("id")) }.getOrNull() ?: continue
+                    list.add(
+                        VirtualButtonLayout(
+                            buttonId = id,
+                            xFraction = o.getDouble("x").toFloat(),
+                            yFraction = o.getDouble("y").toFloat(),
+                            scale = o.optDouble("scale", 1.0).toFloat(),
+                            alpha = o.optDouble("alpha", 0.85).toFloat(),
+                            colorHex = o.optLong("color", 0xFF9D4EDD),
+                            visible = o.optBoolean("visible", true)
+                        )
+                    )
+                }
+                result[k] = list
+            }
+        }
+        return result
+    }
+
+    companion object {
+        fun defaultButtonsForMode(mode: ControllerMode, isLandscape: Boolean): List<VirtualButtonLayout> {
+            return when (mode) {
+                ControllerMode.GAMEPAD, ControllerMode.CUSTOM -> if (!isLandscape) {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.L, 0.10f, 0.14f),
+                        VirtualButtonLayout(VirtualButtonId.R, 0.90f, 0.14f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.22f, 0.36f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.10f, 0.50f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.34f, 0.50f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.22f, 0.64f),
+                        VirtualButtonLayout(VirtualButtonId.Y, 0.78f, 0.36f),
+                        VirtualButtonLayout(VirtualButtonId.X, 0.90f, 0.50f),
+                        VirtualButtonLayout(VirtualButtonId.B, 0.66f, 0.50f),
+                        VirtualButtonLayout(VirtualButtonId.A, 0.78f, 0.64f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.36f, 0.86f),
+                        VirtualButtonLayout(VirtualButtonId.START, 0.64f, 0.86f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.50f, 0.50f),
+                        VirtualButtonLayout(VirtualButtonId.NUM_1, 0.10f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_2, 0.20f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_3, 0.30f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_4, 0.40f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_5, 0.50f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_6, 0.60f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_7, 0.70f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_8, 0.80f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_9, 0.90f, 0.86f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.NUM_0, 0.50f, 0.94f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.STAR, 0.30f, 0.94f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.POUND, 0.70f, 0.94f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.MENU, 0.14f, 0.25f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.BACK, 0.86f, 0.25f, visible = false),
+                        VirtualButtonLayout(VirtualButtonId.PAUSE, 0.50f, 0.12f, visible = false)
+                    )
+                } else {
+                    listOf(
+                        VirtualButtonLayout(VirtualButtonId.L, 0.08f, 0.16f),
+                        VirtualButtonLayout(VirtualButtonId.R, 0.92f, 0.16f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.14f, 0.38f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.07f, 0.54f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.21f, 0.54f),
+                        VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.14f, 0.70f),
+                        VirtualButtonLayout(VirtualButtonId.Y, 0.86f, 0.38f),
+                        VirtualButtonLayout(VirtualButtonId.X, 0.93f, 0.54f),
+                        VirtualButtonLayout(VirtualButtonId.B, 0.79f, 0.54f),
+                        VirtualButtonLayout(VirtualButtonId.A, 0.86f, 0.70f),
+                        VirtualButtonLayout(VirtualButtonId.OK, 0.86f, 0.54f),
+                        VirtualButtonLayout(VirtualButtonId.SELECT, 0.10f, 0.88f),
+                        VirtualButtonLayout(VirtualButtonId.START, 0.90f, 0.88f)
+                    )
+                }
+                ControllerMode.NOKIA_CLASSIC, ControllerMode.SONY_ERICSSON -> listOf(
+                    VirtualButtonLayout(VirtualButtonId.MENU, 0.14f, 0.14f),
+                    VirtualButtonLayout(VirtualButtonId.BACK, 0.86f, 0.14f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.26f, 0.24f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.14f, 0.36f),
+                    VirtualButtonLayout(VirtualButtonId.OK, 0.26f, 0.36f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.38f, 0.36f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.26f, 0.48f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_1, 0.62f, 0.22f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_2, 0.76f, 0.22f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_3, 0.90f, 0.22f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_4, 0.62f, 0.40f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_5, 0.76f, 0.40f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_6, 0.90f, 0.40f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_7, 0.62f, 0.58f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_8, 0.76f, 0.58f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_9, 0.90f, 0.58f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.STAR, 0.62f, 0.76f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.NUM_0, 0.76f, 0.76f, scale = 0.85f),
+                    VirtualButtonLayout(VirtualButtonId.POUND, 0.90f, 0.76f, scale = 0.85f)
+                )
+                ControllerMode.TOUCH_CONTROLLER -> listOf(
+                    VirtualButtonLayout(VirtualButtonId.DPAD_UP, 0.18f, 0.42f, scale = 0.95f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_LEFT, 0.08f, 0.56f, scale = 0.95f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_RIGHT, 0.28f, 0.56f, scale = 0.95f),
+                    VirtualButtonLayout(VirtualButtonId.DPAD_DOWN, 0.18f, 0.70f, scale = 0.95f),
+                    VirtualButtonLayout(VirtualButtonId.OK, 0.84f, 0.56f, scale = 1.15f),
+                    VirtualButtonLayout(VirtualButtonId.PAUSE, 0.50f, 0.84f, scale = 0.85f)
+                )
+            }
+        }
+    }
+}

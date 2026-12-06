@@ -1,0 +1,6 @@
+{
+  "name": "JAVA EMULATOR PRO",
+  "description": "محاكي ألعاب الجافا القديمة J2ME / MIDP مع دعم يد التحكم والأزرار المخصصة وإدارة ملفات JAR و JAD",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
