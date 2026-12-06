@@ -42,6 +42,8 @@ class VmInterpreter(
 
     private val staticFieldOwnerCache = ConcurrentHashMap<String, ClassFile>()
     private val instanceFieldOwnerCache = ConcurrentHashMap<String, String>()
+    private val callDepth = ThreadLocal.withInitial { 0 }
+    private val maxCallDepth = 450
 
     var midletInstance: VmObject? = null
 
@@ -107,7 +109,7 @@ class VmInterpreter(
         }
     }
 
-    private fun reportVmException(t: Throwable) {
+    private fun reportVmException(t: Throwable, isCriticalLoop: Boolean = false) {
         val msg = when (t) {
             is VmThrownException -> {
                 val obj = t.vmThrowable as? VmObject
@@ -117,7 +119,8 @@ class VmInterpreter(
             else -> t.message ?: t::class.java.simpleName
         }
         missingSymbols.add(msg)
-        if (!::runtime.isInitialized || !runtime.hasDrawnContent) {
+        val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
+        if (isCriticalLoop || !hasDrawn || t is Error) {
             onFatalError(msg)
         }
     }
@@ -163,7 +166,8 @@ class VmInterpreter(
             } catch (_: VmStoppedException) {
             } catch (_: InterruptedException) {
             } catch (t: Throwable) {
-                reportVmException(t)
+                val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
+                reportVmException(t, isCriticalLoop = !hasDrawn)
             } finally {
                 threadCount.decrementAndGet()
             }
@@ -211,6 +215,13 @@ class VmInterpreter(
         }
         eventQueue.clear()
         runCatching { threadPool.shutdownNow() }
+    }
+
+    fun stopAndAwait(timeoutMs: Long = 150L) {
+        stop()
+        runCatching {
+            threadPool.awaitTermination(timeoutMs.coerceIn(10L, 1000L), TimeUnit.MILLISECONDS)
+        }
     }
 
     fun loadClass(internalName: String): ClassFile? {
@@ -354,6 +365,9 @@ class VmInterpreter(
         "java/lang/ArithmeticException",
         "java/lang/NumberFormatException",
         "java/lang/SecurityException" -> "java/lang/RuntimeException"
+        "java/lang/StackOverflowError",
+        "java/lang/OutOfMemoryError",
+        "java/lang/NoClassDefFoundError" -> "java/lang/Error"
         "java/lang/Exception",
         "java/lang/Error" -> "java/lang/Throwable"
         "java/lang/Throwable" -> "java/lang/Object"
@@ -542,6 +556,11 @@ class VmInterpreter(
     private fun executeMethod(cf: ClassFile, method: MethodInfo, args: List<Any?>): Any? {
         val code = method.code
         if (code.isEmpty()) return null
+        val depth = (callDepth.get() ?: 0) + 1
+        if (depth > maxCallDepth) {
+            throw VmThrownException(VmObject("java/lang/StackOverflowError", hashMapOf("detailMessage" to "${cf.thisClass}.${method.name}")))
+        }
+        callDepth.set(depth)
 
         val locals = arrayOfNulls<Any?>(maxOf(method.maxLocals, args.size * 2 + 4))
         var slot = 0
@@ -1045,6 +1064,7 @@ class VmInterpreter(
             }
             return null
         } finally {
+            callDepth.set(((callDepth.get() ?: 1) - 1).coerceAtLeast(0))
             acquiredLocks?.forEach { lock ->
                 while (lock.isHeldByCurrentThread) {
                     lock.unlock()

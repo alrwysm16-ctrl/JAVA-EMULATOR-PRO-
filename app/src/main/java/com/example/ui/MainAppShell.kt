@@ -84,6 +84,9 @@ fun MainAppShell(
     val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
     val selfTestResults by viewModel.selfTestResults.collectAsStateWithLifecycle()
     val isRunningSelfTests by viewModel.isRunningSelfTests.collectAsStateWithLifecycle()
+    val graphicsTestResult by viewModel.graphicsTestResult.collectAsStateWithLifecycle()
+    val isRunningGraphicsTest by viewModel.isRunningGraphicsTest.collectAsStateWithLifecycle()
+    val gameStatuses by viewModel.gameStatuses.collectAsStateWithLifecycle()
 
     val isArabic = settings.language == AppLanguage.AR
     val strings = remember(settings.language) { AppStrings.forLanguage(settings.language) }
@@ -157,6 +160,11 @@ fun MainAppShell(
             viewModel.reimportGameJar(gid, uri)
         }
         reimportTargetGameId = null
+    }
+    val exportDiagnosticsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportDiagnosticsLogToUri(uri)
     }
 
     fun navigateTo(route: String) {
@@ -372,7 +380,8 @@ fun MainAppShell(
                                                 onReimportJar = { g ->
                                                     reimportTargetGameId = g.id
                                                     reimportJarLauncher.launch(arrayOf("*/*"))
-                                                }
+                                                },
+                                                gameStatuses = gameStatuses
                                             )
                                         }
 
@@ -398,7 +407,8 @@ fun MainAppShell(
                                                 onImportMultiple = {},
                                                 onRenameGame = viewModel::renameGame,
                                                 onDeleteGame = viewModel::deleteGame,
-                                                onChangeCover = {}
+                                                onChangeCover = {},
+                                                gameStatuses = gameStatuses
                                             )
                                         }
 
@@ -431,7 +441,8 @@ fun MainAppShell(
                                                 onReimportJar = { g ->
                                                     reimportTargetGameId = g.id
                                                     reimportJarLauncher.launch(arrayOf("*/*"))
-                                                }
+                                                },
+                                                gameStatuses = gameStatuses
                                             )
                                         }
 
@@ -472,7 +483,8 @@ fun MainAppShell(
                                                 onPlayGame = ::playAndOpenPlayer,
                                                 onToggleFavorite = viewModel::toggleFavorite,
                                                 onShowInfo = { infoGame = it },
-                                                onOpenOnlineUrl = viewModel::openExternalUrl
+                                                onOpenOnlineUrl = viewModel::openExternalUrl,
+                                                gameStatuses = gameStatuses
                                             )
                                         }
 
@@ -527,7 +539,15 @@ fun MainAppShell(
                                                 onRunSelfTests = viewModel::runSelfTests,
                                                 onDeleteCrashReport = viewModel::deleteCrashReport,
                                                 onClearCrashReports = viewModel::clearCrashReports,
-                                                onClearLogs = viewModel::clearDiagnosticLogs
+                                                onClearLogs = viewModel::clearDiagnosticLogs,
+                                                graphicsTestResult = graphicsTestResult,
+                                                isRunningGraphicsTest = isRunningGraphicsTest,
+                                                onRunGraphicsTest = viewModel::runGraphicsSelfTest,
+                                                onBuildReportText = viewModel::buildDiagnosticsReportText,
+                                                onExportReport = {
+                                                    exportDiagnosticsLauncher.launch("java_emulator_pro_diagnostics.txt")
+                                                },
+                                                onNotify = viewModel::showMessage
                                             )
                                         }
 

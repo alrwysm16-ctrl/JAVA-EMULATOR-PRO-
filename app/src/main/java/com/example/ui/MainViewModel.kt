@@ -30,7 +30,11 @@ import com.example.j2me.engine.DiagnosticLogEntry
 import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.GameLibraryStatus
+import com.example.j2me.engine.GameSessionPhase
 import com.example.j2me.engine.GraphicsQuality
+import com.example.j2me.engine.GraphicsSurfaceProbe
+import com.example.j2me.engine.GraphicsSurfaceProbeResult
 import com.example.j2me.engine.J2meEngine
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.engine.PerGameOverride
@@ -100,6 +104,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val sessionState: StateFlow<EmulatorSessionState> = engine.sessionState
+    val sessionPhase: StateFlow<GameSessionPhase> = engine.sessionPhase
     val frameBitmap: StateFlow<Bitmap?> = engine.frameBitmap
     val gamepadState: StateFlow<GamepadLiveState> = gamepadManager.liveState
     val crashReports: StateFlow<List<CrashReport>> = engine.crashReportManager.reports
@@ -149,6 +154,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isRunningSelfTests = MutableStateFlow(false)
     val isRunningSelfTests: StateFlow<Boolean> = _isRunningSelfTests.asStateFlow()
+
+    private val _graphicsTestResult = MutableStateFlow<GraphicsSurfaceProbeResult?>(null)
+    val graphicsTestResult: StateFlow<GraphicsSurfaceProbeResult?> = _graphicsTestResult.asStateFlow()
+
+    private val _isRunningGraphicsTest = MutableStateFlow(false)
+    val isRunningGraphicsTest: StateFlow<Boolean> = _isRunningGraphicsTest.asStateFlow()
+
+    private val _gameStatuses = MutableStateFlow<Map<String, GameLibraryStatus>>(emptyMap())
+    val gameStatuses: StateFlow<Map<String, GameLibraryStatus>> = _gameStatuses.asStateFlow()
 
     private val runtimeVerifiedIds = linkedSetOf<String>()
 
@@ -211,6 +225,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            engine.sessionState.collect { st ->
+                val activeId = _activeGame.value?.id
+                val cur = _gameStatuses.value.toMutableMap()
+                when (st) {
+                    is EmulatorSessionState.Loading -> {
+                        if (activeId != null) {
+                            cur[activeId] = if (st.phase == GameSessionPhase.VALIDATING) {
+                                GameLibraryStatus.INSPECTING
+                            } else {
+                                GameLibraryStatus.PREPARING
+                            }
+                        }
+                    }
+                    is EmulatorSessionState.Running -> {
+                        if (activeId != null) {
+                            cur[activeId] = GameLibraryStatus.RUNNING
+                        }
+                    }
+                    is EmulatorSessionState.Error -> {
+                        if (activeId != null) {
+                            val msg = st.message.lowercase()
+                            cur[activeId] = if ("api" in msg || "mascot" in msg || "unsupported" in msg) {
+                                GameLibraryStatus.INCOMPATIBLE
+                            } else {
+                                GameLibraryStatus.FAILED
+                            }
+                        }
+                    }
+                    EmulatorSessionState.Idle -> {
+                        cur.entries.forEach { e ->
+                            if (e.value == GameLibraryStatus.RUNNING || e.value == GameLibraryStatus.PREPARING) {
+                                cur[e.key] = GameLibraryStatus.READY
+                            }
+                        }
+                    }
+                }
+                _gameStatuses.value = cur
+            }
+        }
+    }
+
+    private fun setGameStatus(gameId: String, status: GameLibraryStatus) {
+        _gameStatuses.value = _gameStatuses.value.toMutableMap().apply {
+            put(gameId, status)
+        }
     }
 
     fun scanLibraryCompatibility() {
@@ -218,11 +278,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isScanningCompatibility.value = true
             val list = withContext(Dispatchers.IO) {
                 allGames.value.mapNotNull { game ->
-                    val bytes = repository.loadJarBytesForGame(game) ?: return@mapNotNull null
+                    setGameStatus(game.id, GameLibraryStatus.INSPECTING)
+                    val bytes = repository.loadJarBytesForGame(game) ?: run {
+                        setGameStatus(game.id, GameLibraryStatus.FAILED)
+                        return@mapNotNull null
+                    }
                     val parsed = runCatching {
                         JarPackageParser.parseJarBytes(bytes, fallbackName = game.title)
-                    }.getOrNull() ?: return@mapNotNull null
+                    }.getOrNull() ?: run {
+                        setGameStatus(game.id, GameLibraryStatus.FAILED)
+                        return@mapNotNull null
+                    }
                     val verified = runtimeVerifiedIds.contains(game.id)
+                    setGameStatus(
+                        game.id,
+                        if (parsed.compatibility.isSupported) GameLibraryStatus.READY else GameLibraryStatus.INCOMPATIBLE
+                    )
                     GameCompatibilityReportItem(
                         id = game.id,
                         title = game.title,
@@ -268,9 +339,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun inspectSingleGameCompatibility(game: GameEntity): JarCompatibilityReport? =
         withContext(Dispatchers.IO) {
-            val bytes = repository.loadJarBytesForGame(game) ?: return@withContext null
+            setGameStatus(game.id, GameLibraryStatus.INSPECTING)
+            val bytes = repository.loadJarBytesForGame(game) ?: run {
+                setGameStatus(game.id, GameLibraryStatus.FAILED)
+                return@withContext null
+            }
             val parsed = runCatching { JarPackageParser.parseJarBytes(bytes, fallbackName = game.title) }.getOrNull()
-                ?: return@withContext null
+                ?: run {
+                    setGameStatus(game.id, GameLibraryStatus.FAILED)
+                    return@withContext null
+                }
+            setGameStatus(
+                game.id,
+                if (parsed.compatibility.isSupported) GameLibraryStatus.READY else GameLibraryStatus.INCOMPATIBLE
+            )
             parsed.compatibility.copy(testedRuntimeVerified = runtimeVerifiedIds.contains(game.id))
         }
 
@@ -315,12 +397,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun launchGame(game: GameEntity, customWidth: Int? = null, customHeight: Int? = null) {
         viewModelScope.launch {
+            _activeGame.value = game
+            setGameStatus(game.id, GameLibraryStatus.PREPARING)
             val bytes = repository.loadJarBytesForGame(game)
             if (bytes == null) {
+                setGameStatus(game.id, GameLibraryStatus.FAILED)
                 showMessage(if (settings.value.language == AppLanguage.AR) "تعذر العثور على ملف اللعبة" else "Game JAR file not found")
                 return@launch
             }
-            _activeGame.value = game
             repository.markPlayed(game.id)
             val s = settings.value
             val override = perGameOverrides.value[game.id]
@@ -410,6 +494,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshDiagnosticsSnapshot() {
         DiagnosticsLogger.refreshMemoryMetrics()
         gamepadManager.refreshConnectedDevices()
+    }
+
+    fun runGraphicsSelfTest() {
+        if (_isRunningGraphicsTest.value) return
+        viewModelScope.launch {
+            _isRunningGraphicsTest.value = true
+            val res = withContext(Dispatchers.Default) {
+                GraphicsSurfaceProbe.runProbe(240, 320)
+            }
+            _graphicsTestResult.value = res
+            _isRunningGraphicsTest.value = false
+            val ar = settings.value.language == AppLanguage.AR
+            showMessage(
+                if (res.framebufferOk) {
+                    if (ar) "نجح اختبار الشاشة والرسوميات (${res.activeBackendLabel})"
+                    else "Graphics probe passed (${res.activeBackendLabel})"
+                } else {
+                    if (ar) "فشل اختبار الرسوميات: ${res.detail}"
+                    else "Graphics probe failed: ${res.detail}"
+                }
+            )
+        }
+    }
+
+    fun buildDiagnosticsReportText(): String {
+        val devs = gamepadManager.liveState.value.connectedDevices
+        val gpSummary = if (devs.isEmpty()) "None" else devs.joinToString(", ") { it.name }
+        return DiagnosticsLogger.buildFormattedReport(
+            crashReports = engine.crashReportManager.reports.value,
+            gamepadSummary = gpSummary
+        )
+    }
+
+    fun exportDiagnosticsLogToUri(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val reportText = buildDiagnosticsReportText()
+                withContext(Dispatchers.IO) {
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(reportText.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }.onSuccess {
+                val ar = settings.value.language == AppLanguage.AR
+                showMessage(if (ar) "تم تصدير تقرير التشخيص بنجاح" else "Diagnostics log exported")
+            }.onFailure {
+                showMessage(it.message ?: "Export failed")
+            }
+        }
     }
 
     fun runSelfTests() {
@@ -543,6 +676,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeGame.value = null
     }
 
+    fun stopAndResetEngine() {
+        engine.resetEngine()
+        _activeGame.value = null
+        val ar = settings.value.language == AppLanguage.AR
+        showMessage(if (ar) "تم إيقاف الجلسة وإعادة ضبط المحرك" else "Engine stopped and reset cleanly")
+    }
+
+    fun onAppBackgrounded() {
+        engine.releaseAllKeys()
+        if (engine.sessionState.value is EmulatorSessionState.Running) {
+            engine.pause()
+        }
+    }
+
     fun importJarUri(uri: Uri, onImported: ((GameEntity) -> Unit)? = null) {
         viewModelScope.launch {
             val fileName = uri.lastPathSegment?.lowercase() ?: ""
@@ -550,28 +697,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 importJadUri(uri)
                 return@launch
             }
+            val wasRunning = engine.sessionState.value is EmulatorSessionState.Running
+            if (!wasRunning) {
+                engine.markExternalPhase(GameSessionPhase.IMPORTING, "Importing JAR package...")
+            }
             when (val res = repository.importJarOrJadFromUri(uri, _pendingJadAttrs.value)) {
                 is ImportResult.Success -> {
                     _pendingJadAttrs.value = emptyMap()
+                    setGameStatus(res.game.id, GameLibraryStatus.READY)
                     refreshStorageStats()
                     val ar = settings.value.language == AppLanguage.AR
-                    showMessage(if (ar) "تم استيراد: ${res.game.title}" else "Imported: ${res.game.title}")
+                    val msg = if (res.alreadyExists) {
+                        if (ar) "اللعبة موجودة مسبقاً في المكتبة: ${res.game.title}" else "Already in library: ${res.game.title}"
+                    } else {
+                        if (ar) "تم استيراد: ${res.game.title}" else "Imported: ${res.game.title}"
+                    }
+                    showMessage(msg)
+                    if (!wasRunning) engine.markExternalPhase(GameSessionPhase.IDLE)
                     onImported?.invoke(res.game)
                 }
-                is ImportResult.Error -> showMessage(res.message)
+                is ImportResult.Error -> {
+                    if (!wasRunning) engine.markExternalPhase(GameSessionPhase.IDLE)
+                    showMessage(res.message)
+                }
             }
         }
     }
 
     fun importMultipleJars(uris: List<Uri>) {
         viewModelScope.launch {
+            val wasRunning = engine.sessionState.value is EmulatorSessionState.Running
+            if (!wasRunning) {
+                engine.markExternalPhase(GameSessionPhase.IMPORTING, "Importing ${uris.size} JAR packages...")
+            }
             var ok = 0
+            var dup = 0
             for (u in uris) {
-                if (repository.importJarOrJadFromUri(u) is ImportResult.Success) ok++
+                when (val res = repository.importJarOrJadFromUri(u)) {
+                    is ImportResult.Success -> {
+                        setGameStatus(res.game.id, GameLibraryStatus.READY)
+                        if (res.alreadyExists) dup++ else ok++
+                    }
+                    is ImportResult.Error -> Unit
+                }
             }
             refreshStorageStats()
+            if (!wasRunning) engine.markExternalPhase(GameSessionPhase.IDLE)
             val ar = settings.value.language == AppLanguage.AR
-            showMessage(if (ar) "تم استيراد $ok ملفات بنجاح" else "Successfully imported $ok games")
+            showMessage(
+                if (ar) "تم استيراد $ok ملفات بنجاح" + if (dup > 0) " ($dup مكرر)" else ""
+                else "Imported $ok games" + if (dup > 0) " ($dup duplicate)" else ""
+            )
         }
     }
 

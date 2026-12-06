@@ -2,6 +2,9 @@ package com.example.j2me.midp
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaPlayer
+import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.m3g.M3gNativeBridge
 import com.example.j2me.vm.VmArray
@@ -144,6 +147,9 @@ class MidpRuntime(
     private var emitBufferA = true
     private val offscreenBitmap: Bitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
     private val frameLock = Any()
+    private val activeHeldKeyCodes = linkedSetOf<Int>()
+    private val activeMediaPlayers = mutableListOf<MediaPlayer>()
+    private val tempAudioFiles = mutableListOf<File>()
 
     private val timers = mutableListOf<Boolean>()
 
@@ -209,6 +215,67 @@ class MidpRuntime(
                 "out", "err" -> VmObject("java/io/PrintStream")
                 else -> null
             }
+            "java/lang/Integer" -> when (fieldName) {
+                "MIN_VALUE" -> Int.MIN_VALUE
+                "MAX_VALUE" -> Int.MAX_VALUE
+                "SIZE" -> 32
+                else -> null
+            }
+            "java/lang/Long" -> when (fieldName) {
+                "MIN_VALUE" -> Long.MIN_VALUE
+                "MAX_VALUE" -> Long.MAX_VALUE
+                "SIZE" -> 64
+                else -> null
+            }
+            "java/lang/Short" -> when (fieldName) {
+                "MIN_VALUE" -> Short.MIN_VALUE.toInt()
+                "MAX_VALUE" -> Short.MAX_VALUE.toInt()
+                else -> null
+            }
+            "java/lang/Byte" -> when (fieldName) {
+                "MIN_VALUE" -> Byte.MIN_VALUE.toInt()
+                "MAX_VALUE" -> Byte.MAX_VALUE.toInt()
+                else -> null
+            }
+            "java/lang/Character" -> when (fieldName) {
+                "MIN_VALUE" -> 0
+                "MAX_VALUE" -> 65535
+                "MIN_RADIX" -> 2
+                "MAX_RADIX" -> 36
+                else -> null
+            }
+            "java/lang/Float" -> when (fieldName) {
+                "NaN" -> Float.NaN
+                "POSITIVE_INFINITY" -> Float.POSITIVE_INFINITY
+                "NEGATIVE_INFINITY" -> Float.NEGATIVE_INFINITY
+                "MAX_VALUE" -> Float.MAX_VALUE
+                "MIN_VALUE" -> Float.MIN_VALUE
+                else -> null
+            }
+            "java/lang/Double" -> when (fieldName) {
+                "NaN" -> Double.NaN
+                "POSITIVE_INFINITY" -> Double.POSITIVE_INFINITY
+                "NEGATIVE_INFINITY" -> Double.NEGATIVE_INFINITY
+                "MAX_VALUE" -> Double.MAX_VALUE
+                "MIN_VALUE" -> Double.MIN_VALUE
+                else -> null
+            }
+            "java/lang/Boolean" -> when (fieldName) {
+                "TRUE" -> VmObject("java/lang/Boolean", hashMapOf("value" to 1))
+                "FALSE" -> VmObject("java/lang/Boolean", hashMapOf("value" to 0))
+                else -> null
+            }
+            "java/util/Calendar" -> when (fieldName) {
+                "YEAR" -> Calendar.YEAR; "MONTH" -> Calendar.MONTH; "DATE" -> Calendar.DATE
+                "DAY_OF_MONTH" -> Calendar.DAY_OF_MONTH; "DAY_OF_WEEK" -> Calendar.DAY_OF_WEEK
+                "HOUR" -> Calendar.HOUR; "HOUR_OF_DAY" -> Calendar.HOUR_OF_DAY
+                "MINUTE" -> Calendar.MINUTE; "SECOND" -> Calendar.SECOND; "MILLISECOND" -> Calendar.MILLISECOND
+                "AM_PM" -> Calendar.AM_PM; "AM" -> Calendar.AM; "PM" -> Calendar.PM
+                "SUNDAY" -> Calendar.SUNDAY; "MONDAY" -> Calendar.MONDAY; "TUESDAY" -> Calendar.TUESDAY
+                "WEDNESDAY" -> Calendar.WEDNESDAY; "THURSDAY" -> Calendar.THURSDAY
+                "FRIDAY" -> Calendar.FRIDAY; "SATURDAY" -> Calendar.SATURDAY
+                else -> null
+            }
             "javax/microedition/lcdui/Canvas",
             "com/nokia/mid/ui/FullCanvas",
             "javax/microedition/lcdui/game/GameCanvas" -> when (fieldName) {
@@ -217,7 +284,9 @@ class MidpRuntime(
                 "KEY_NUM0" -> 48; "KEY_NUM1" -> 49; "KEY_NUM2" -> 50; "KEY_NUM3" -> 51
                 "KEY_NUM4" -> 52; "KEY_NUM5" -> 53; "KEY_NUM6" -> 54; "KEY_NUM7" -> 55
                 "KEY_NUM8" -> 56; "KEY_NUM9" -> 57; "KEY_STAR" -> 42; "KEY_POUND" -> 35
-                "KEY_SOFTKEY1" -> -6; "KEY_SOFTKEY2" -> -7
+                "KEY_SOFTKEY1" -> -6; "KEY_SOFTKEY2" -> -7; "KEY_SOFTKEY3" -> -5
+                "KEY_UP_ARROW" -> -1; "KEY_DOWN_ARROW" -> -2
+                "KEY_LEFT_ARROW" -> -3; "KEY_RIGHT_ARROW" -> -4
                 "KEY_SEND" -> -10; "KEY_END" -> -11
                 "UP_PRESSED" -> (1 shl 1); "DOWN_PRESSED" -> (1 shl 6)
                 "LEFT_PRESSED" -> (1 shl 2); "RIGHT_PRESSED" -> (1 shl 5)
@@ -226,26 +295,11 @@ class MidpRuntime(
                 "GAME_C_PRESSED" -> (1 shl 11); "GAME_D_PRESSED" -> (1 shl 12)
                 else -> null
             }
-            "javax/microedition/lcdui/Graphics" -> when (fieldName) {
+            "javax/microedition/lcdui/Graphics",
+            "com/nokia/mid/ui/DirectGraphics" -> when (fieldName) {
                 "HCENTER" -> 1; "VCENTER" -> 2; "LEFT" -> 4; "RIGHT" -> 8
                 "TOP" -> 16; "BOTTOM" -> 32; "BASELINE" -> 64
                 "SOLID" -> 0; "DOTTED" -> 1
-                else -> null
-            }
-            "javax/microedition/lcdui/Font" -> when (fieldName) {
-                "STYLE_PLAIN" -> 0; "STYLE_BOLD" -> 1; "STYLE_ITALIC" -> 2; "STYLE_UNDERLINED" -> 4
-                "SIZE_MEDIUM" -> 0; "SIZE_SMALL" -> 8; "SIZE_LARGE" -> 16
-                "FACE_SYSTEM" -> 0; "FACE_MONOSPACE" -> 32; "FACE_PROPORTIONAL" -> 64
-                "FONT_STATIC_TEXT" -> 0; "FONT_INPUT_TEXT" -> 1
-                else -> null
-            }
-            "javax/microedition/lcdui/game/Sprite" -> when (fieldName) {
-                "TRANS_NONE" -> 0; "TRANS_MIRROR_ROT180" -> 1; "TRANS_MIRROR" -> 2
-                "TRANS_ROT180" -> 3; "TRANS_MIRROR_ROT270" -> 4; "TRANS_ROT90" -> 5
-                "TRANS_ROT270" -> 6; "TRANS_MIRROR_ROT90" -> 7
-                else -> null
-            }
-            "com/nokia/mid/ui/DirectGraphics" -> when (fieldName) {
                 "TYPE_USHORT_4444_ARGB" -> 4444
                 "TYPE_USHORT_565_RGB" -> 565
                 "TYPE_USHORT_1555_ARGB" -> 555
@@ -255,6 +309,43 @@ class MidpRuntime(
                 "ROTATE_90" -> 90
                 "ROTATE_180" -> 180
                 "ROTATE_270" -> 270
+                else -> null
+            }
+            "javax/microedition/lcdui/Font" -> when (fieldName) {
+                "STYLE_PLAIN" -> 0; "STYLE_BOLD" -> 1; "STYLE_ITALIC" -> 2; "STYLE_UNDERLINED" -> 4
+                "SIZE_MEDIUM" -> 0; "SIZE_SMALL" -> 8; "SIZE_LARGE" -> 16
+                "FACE_SYSTEM" -> 0; "FACE_MONOSPACE" -> 32; "FACE_PROPORTIONAL" -> 64
+                "FONT_STATIC_TEXT" -> 0; "FONT_INPUT_TEXT" -> 1
+                else -> null
+            }
+            "javax/microedition/lcdui/Command" -> when (fieldName) {
+                "SCREEN" -> 1; "BACK" -> 2; "CANCEL" -> 3; "OK" -> 4
+                "HELP" -> 5; "STOP" -> 6; "EXIT" -> 7; "ITEM" -> 8
+                else -> null
+            }
+            "javax/microedition/lcdui/Alert" -> when (fieldName) {
+                "FOREVER" -> -2
+                else -> null
+            }
+            "javax/microedition/lcdui/game/Sprite" -> when (fieldName) {
+                "TRANS_NONE" -> 0; "TRANS_MIRROR_ROT180" -> 1; "TRANS_MIRROR" -> 2
+                "TRANS_ROT180" -> 3; "TRANS_MIRROR_ROT270" -> 4; "TRANS_ROT90" -> 5
+                "TRANS_ROT270" -> 6; "TRANS_MIRROR_ROT90" -> 7
+                else -> null
+            }
+            "javax/microedition/media/Player" -> when (fieldName) {
+                "CLOSED" -> 0; "UNREALIZED" -> 100; "REALIZED" -> 200
+                "PREFETCHED" -> 300; "STARTED" -> 400; "TIME_UNKNOWN" -> -1L
+                else -> null
+            }
+            "com/nokia/mid/sound/Sound" -> when (fieldName) {
+                "FORMAT_TONE" -> 1; "FORMAT_WAV" -> 5
+                "SOUND_PLAYING" -> 0; "SOUND_STOPPED" -> 1; "SOUND_UNINITIALIZED" -> 3
+                else -> null
+            }
+            "javax/microedition/io/HttpConnection" -> when (fieldName) {
+                "GET" -> "GET"; "POST" -> "POST"; "HEAD" -> "HEAD"
+                "HTTP_OK" -> 200; "HTTP_NOT_FOUND" -> 404
                 else -> null
             }
             else -> null
@@ -323,6 +414,11 @@ class MidpRuntime(
     }
 
     fun handleKeyDown(keyCode: Int) {
+        synchronized(activeHeldKeyCodes) {
+            if (!activeHeldKeyCodes.add(keyCode)) {
+                return
+            }
+        }
         val gameAction = mapKeyCodeToGameAction(keyCode)
         keyStatesBitmask = keyStatesBitmask or actionToBit(gameAction)
         val disp = currentDisplayable ?: return
@@ -350,12 +446,33 @@ class MidpRuntime(
     }
 
     fun handleKeyUp(keyCode: Int) {
+        synchronized(activeHeldKeyCodes) {
+            activeHeldKeyCodes.remove(keyCode)
+        }
         val gameAction = mapKeyCodeToGameAction(keyCode)
         keyStatesBitmask = keyStatesBitmask and actionToBit(gameAction).inv()
         val disp = currentDisplayable ?: return
         if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
             interpreter.postVmTask {
                 interpreter.invokeVirtualIfPresent(disp, "keyReleased", "(I)V", listOf(keyCode))
+            }
+        }
+    }
+
+    fun releaseAllKeys() {
+        val held: List<Int> = synchronized(activeHeldKeyCodes) {
+            val copy = activeHeldKeyCodes.toList()
+            activeHeldKeyCodes.clear()
+            copy
+        }
+        keyStatesBitmask = 0
+        if (held.isEmpty() || interpreter.isStopped || isReleased) return
+        val disp = currentDisplayable ?: return
+        if (interpreter.isInstanceOf(disp.className, "javax/microedition/lcdui/Canvas")) {
+            interpreter.postVmTask {
+                for (code in held) {
+                    interpreter.invokeVirtualIfPresent(disp, "keyReleased", "(I)V", listOf(code))
+                }
             }
         }
     }
@@ -457,11 +574,25 @@ class MidpRuntime(
     fun release() {
         isReleased = true
         timers.indices.forEach { timers[it] = false }
+        synchronized(activeHeldKeyCodes) { activeHeldKeyCodes.clear() }
+        keyStatesBitmask = 0
+        synchronized(activeMediaPlayers) {
+            activeMediaPlayers.forEach { mp ->
+                runCatching {
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                }
+            }
+            activeMediaPlayers.clear()
+        }
+        synchronized(tempAudioFiles) {
+            tempAudioFiles.forEach { f -> runCatching { f.delete() } }
+            tempAudioFiles.clear()
+        }
         synchronized(frameLock) {
             runCatching { m3gBridge.release() }
-            runCatching { frontBufferA.recycle() }
-            runCatching { frontBufferB.recycle() }
-            runCatching { offscreenBitmap.recycle() }
+            // Do NOT recycle frontBufferA/B or offscreenBitmap here while Compose UI may still hold a frame reference;
+            // marking isReleased stops further emissions and GC collects cleanly once StateFlow drops the reference.
         }
     }
 
@@ -528,6 +659,21 @@ class MidpRuntime(
             return when (name) {
                 "forName" -> {
                     val n = asJavaString(args.firstOrNull())?.replace('.', '/') ?: ""
+                    val loaded = interpreter.loadClass(n)
+                    val isKnownBuiltIn = n.startsWith("java/lang/") ||
+                        n.startsWith("java/util/") ||
+                        n.startsWith("java/io/") ||
+                        n.startsWith("javax/microedition/lcdui/") ||
+                        n.startsWith("javax/microedition/midlet/") ||
+                        n.startsWith("javax/microedition/rms/") ||
+                        n.startsWith("javax/microedition/media/") ||
+                        n.startsWith("javax/microedition/m3g/") ||
+                        n.startsWith("javax/microedition/io/Connector") ||
+                        n.startsWith("javax/microedition/io/file/") ||
+                        n.startsWith("com/nokia/mid/")
+                    if (loaded == null && !isKnownBuiltIn) {
+                        throw VmThrownException(VmObject("java/lang/ClassNotFoundException", hashMapOf("detailMessage" to n)))
+                    }
                     true to VmObject("java/lang/Class", hashMapOf("name" to n))
                 }
                 "getResourceAsStream" -> {
@@ -621,14 +767,25 @@ class MidpRuntime(
                     true to res
                 }
                 "lastIndexOf" -> {
-                    val ch = args[0]
+                    val ch = args.getOrNull(0)
+                    val from = if (args.size > 1) VmArray.toInt(args[1]) else (s?.length ?: 0)
                     val other = asJavaString(ch)
                     val res = when {
-                        ch is Int -> s?.lastIndexOf(ch.toChar()) ?: -1
-                        other != null -> s?.lastIndexOf(other) ?: -1
+                        ch is Int -> s?.lastIndexOf(ch.toChar(), from) ?: -1
+                        other != null -> s?.lastIndexOf(other, from) ?: -1
                         else -> -1
                     }
                     true to res
+                }
+                "regionMatches" -> {
+                    val ignoreCase = if (args.size >= 5) VmArray.toInt(args[0]) != 0 else false
+                    val offset = if (args.size >= 5) 1 else 0
+                    val toffset = VmArray.toInt(args.getOrNull(offset))
+                    val other = asJavaString(args.getOrNull(offset + 1)) ?: ""
+                    val ooffset = VmArray.toInt(args.getOrNull(offset + 2))
+                    val len = VmArray.toInt(args.getOrNull(offset + 3))
+                    val matched = s?.regionMatches(toffset, other, ooffset, len, ignoreCase = ignoreCase) ?: false
+                    true to (if (matched) 1 else 0)
                 }
                 "substring" -> {
                     val str = s ?: ""
@@ -878,18 +1035,20 @@ class MidpRuntime(
             val obj = receiver as? VmObject
             return when (name) {
                 "<init>" -> {
-                    val v = if (args[0] is Int) VmArray.toInt(args[0]) else (asJavaString(args[0])?.trim()?.toIntOrNull() ?: 0)
+                    val a0 = args.getOrNull(0)
+                    val v = if (a0 is Int) a0 else (asJavaString(a0)?.trim()?.toIntOrNull() ?: 0)
                     obj?.fields?.set("value", v)
                     true to Unit
                 }
                 "parseInt" -> {
                     val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
-                    val s = asJavaString(args[0])?.trim() ?: ""
+                    val s = asJavaString(args.getOrNull(0))?.trim() ?: ""
                     val parsed = s.toIntOrNull(radix) ?: throw VmThrownException(VmObject("java/lang/NumberFormatException", hashMapOf("detailMessage" to s)))
                     true to parsed
                 }
-                "toHexString" -> true to Integer.toHexString(VmArray.toInt(args[0]))
-                "toBinaryString" -> true to Integer.toBinaryString(VmArray.toInt(args[0]))
+                "toHexString" -> true to Integer.toHexString(VmArray.toInt(args.getOrNull(0)))
+                "toOctalString" -> true to Integer.toOctalString(VmArray.toInt(args.getOrNull(0)))
+                "toBinaryString" -> true to Integer.toBinaryString(VmArray.toInt(args.getOrNull(0)))
                 "toString" -> {
                     val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
                     val num = if (args.isNotEmpty()) VmArray.toInt(args[0]) else VmArray.toInt(obj?.fields?.get("value"))
@@ -897,7 +1056,17 @@ class MidpRuntime(
                 }
                 "intValue" -> true to VmArray.toInt(obj?.fields?.get("value"))
                 "longValue" -> true to VmArray.toInt(obj?.fields?.get("value")).toLong()
-                "valueOf" -> true to VmObject("java/lang/Integer", hashMapOf("value" to (if (args[0] is Int) VmArray.toInt(args[0]) else (asJavaString(args[0])?.trim()?.toIntOrNull() ?: 0))))
+                "hashCode" -> true to VmArray.toInt(obj?.fields?.get("value"))
+                "equals" -> {
+                    val other = (args.getOrNull(0) as? VmObject)?.fields?.get("value")
+                    true to (if (other != null && VmArray.toInt(other) == VmArray.toInt(obj?.fields?.get("value"))) 1 else 0)
+                }
+                "valueOf" -> {
+                    val a0 = args.getOrNull(0)
+                    val radix = if (args.size > 1) VmArray.toInt(args[1]) else 10
+                    val v = if (a0 is Int) a0 else (asJavaString(a0)?.trim()?.toIntOrNull(radix) ?: 0)
+                    true to VmObject("java/lang/Integer", hashMapOf("value" to v))
+                }
                 else -> false to null
             }
         }
@@ -1091,9 +1260,34 @@ class MidpRuntime(
                     true to Unit
                 }
                 "size" -> true to list.size
+                "setSize" -> {
+                    val newSize = VmArray.toInt(args.getOrNull(0)).coerceAtLeast(0)
+                    while (list.size < newSize) list.add(null)
+                    while (list.size > newSize) list.removeAt(list.lastIndex)
+                    true to Unit
+                }
+                "capacity" -> true to maxOf(list.size, 10)
+                "ensureCapacity", "trimToSize" -> true to Unit
                 "isEmpty" -> true to (if (list.isEmpty()) 1 else 0)
-                "contains" -> true to (if (list.contains(args[0])) 1 else 0)
-                "indexOf" -> true to list.indexOf(args[0])
+                "contains" -> true to (if (list.contains(args.getOrNull(0))) 1 else 0)
+                "indexOf" -> {
+                    val target = args.getOrNull(0)
+                    val start = if (args.size > 1) VmArray.toInt(args[1]).coerceAtLeast(0) else 0
+                    var found = -1
+                    for (i in start until list.size) {
+                        if (list[i] == target) { found = i; break }
+                    }
+                    true to found
+                }
+                "lastIndexOf" -> {
+                    val target = args.getOrNull(0)
+                    val start = if (args.size > 1) VmArray.toInt(args[1]).coerceAtMost(list.lastIndex) else list.lastIndex
+                    var found = -1
+                    for (i in start downTo 0) {
+                        if (list[i] == target) { found = i; break }
+                    }
+                    true to found
+                }
                 "elements" -> true to VmObject("java/util/Enumeration", nativeObj = list.toList().iterator())
                 else -> false to null
             }
@@ -2151,13 +2345,40 @@ class MidpRuntime(
                     }
                     true to Unit
                 }
-                "getPixels" -> true to Unit
+                "getPixels" -> {
+                    val arr = args.getOrNull(0) as? VmArray
+                    if (arr?.intData != null) {
+                        if (arr.elementType == "S") {
+                            g.getPixelsShort(
+                                pixels = arr.intData,
+                                offset = VmArray.toInt(args.getOrNull(1)),
+                                scanlength = VmArray.toInt(args.getOrNull(2)),
+                                x = VmArray.toInt(args.getOrNull(3)),
+                                y = VmArray.toInt(args.getOrNull(4)),
+                                width = VmArray.toInt(args.getOrNull(5)),
+                                height = VmArray.toInt(args.getOrNull(6)),
+                                format = VmArray.toInt(args.getOrNull(7))
+                            )
+                        } else {
+                            g.getPixelsInt(
+                                pixels = arr.intData,
+                                offset = VmArray.toInt(args.getOrNull(1)),
+                                scanlength = VmArray.toInt(args.getOrNull(2)),
+                                x = VmArray.toInt(args.getOrNull(3)),
+                                y = VmArray.toInt(args.getOrNull(4)),
+                                width = VmArray.toInt(args.getOrNull(5)),
+                                height = VmArray.toInt(args.getOrNull(6))
+                            )
+                        }
+                    }
+                    true to Unit
+                }
                 "copyArea" -> {
                     g.copyArea(
-                        VmArray.toInt(args[0]), VmArray.toInt(args[1]),
-                        VmArray.toInt(args[2]), VmArray.toInt(args[3]),
-                        VmArray.toInt(args[4]), VmArray.toInt(args[5]),
-                        VmArray.toInt(args[6])
+                        VmArray.toInt(args.getOrNull(0)), VmArray.toInt(args.getOrNull(1)),
+                        VmArray.toInt(args.getOrNull(2)), VmArray.toInt(args.getOrNull(3)),
+                        VmArray.toInt(args.getOrNull(4)), VmArray.toInt(args.getOrNull(5)),
+                        VmArray.toInt(args.getOrNull(6))
                     )
                     true to Unit
                 }
@@ -2168,19 +2389,23 @@ class MidpRuntime(
         if (owner == "com/nokia/mid/ui/DirectUtils") {
             return when (name) {
                 "getDirectGraphics" -> {
-                    val gObj = args[0] as? VmObject
+                    val gObj = args.getOrNull(0) as? VmObject
                     true to VmObject("com/nokia/mid/ui/DirectGraphics", nativeObj = gObj?.nativeObj)
                 }
                 "createImage" -> {
-                    val bmp = if (args[0] is VmArray) {
+                    val bmp = if (args.getOrNull(0) is VmArray) {
                         val b = (args[0] as VmArray).byteData ?: ByteArray(0)
-                        val off = VmArray.toInt(args[1]).coerceIn(0, b.size)
-                        val len = VmArray.toInt(args[2]).coerceIn(0, b.size - off)
+                        val off = VmArray.toInt(args.getOrNull(1)).coerceIn(0, b.size)
+                        val len = VmArray.toInt(args.getOrNull(2)).coerceIn(0, b.size - off)
                         BitmapFactory.decodeByteArray(b, off, len) ?: Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
                     } else {
-                        val w = VmArray.toInt(args[0]).coerceAtLeast(1)
-                        val h = VmArray.toInt(args[1]).coerceAtLeast(1)
-                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        val w = VmArray.toInt(args.getOrNull(0)).coerceAtLeast(1)
+                        val h = VmArray.toInt(args.getOrNull(1)).coerceAtLeast(1)
+                        val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        if (args.size >= 3) {
+                            created.eraseColor(VmArray.toInt(args[2]))
+                        }
+                        created
                     }
                     true to VmObject("javax/microedition/lcdui/Image", nativeObj = MidpImage(bmp, true))
                 }
@@ -2202,14 +2427,43 @@ class MidpRuntime(
         if (owner == "com/nokia/mid/sound/Sound") {
             val obj = receiver as? VmObject
             return when (name) {
-                "<init>" -> true to Unit
-                "init", "stop", "resume", "release", "setGain", "setSoundListener" -> true to Unit
+                "<init>" -> {
+                    val first = args.getOrNull(0)
+                    if (first is VmArray && first.byteData != null) {
+                        obj?.fields?.set("_audioBytes", first.byteData)
+                    } else if (args.size >= 2) {
+                        obj?.fields?.set("_freq", VmArray.toInt(first))
+                        obj?.fields?.set("_dur", VmArray.toLong(args[1]))
+                    }
+                    true to Unit
+                }
+                "init" -> {
+                    val first = args.getOrNull(0)
+                    if (first is VmArray && first.byteData != null) {
+                        obj?.fields?.set("_audioBytes", first.byteData)
+                    } else if (args.size >= 2) {
+                        obj?.fields?.set("_freq", VmArray.toInt(first))
+                        obj?.fields?.set("_dur", VmArray.toLong(args[1]))
+                    }
+                    true to Unit
+                }
+                "stop", "resume", "release", "setSoundListener" -> {
+                    obj?.fields?.set("_state", 1)
+                    true to Unit
+                }
+                "setGain" -> {
+                    obj?.fields?.set("gain", VmArray.toInt(args.getOrNull(0)))
+                    true to Unit
+                }
                 "play" -> {
-                    audioPlayer.playTone(69, 90, 75)
+                    runCatching {
+                        val dur = ((obj?.fields?.get("_dur") as? Long) ?: 90L).toInt().coerceIn(30, 500)
+                        audioPlayer.playTone(69, dur, 75)
+                    }
                     true to Unit
                 }
                 "getGain" -> true to (obj?.fields?.get("gain") as? Int ?: 200)
-                "getState" -> true to 1 // SOUND_STOPPED
+                "getState" -> true to (obj?.fields?.get("_state") as? Int ?: 1)
                 "getConcurrentSoundCount" -> true to 4
                 else -> false to null
             }
@@ -2220,13 +2474,13 @@ class MidpRuntime(
             val rs = (receiver as? VmObject)?.nativeObj as? RecordStoreInstance
             return when (name) {
                 "openRecordStore" -> {
-                    val storeName = asJavaString(args[0]) ?: "default"
-                    val create = VmArray.toInt(args[1]) != 0
+                    val storeName = asJavaString(args.getOrNull(0)) ?: "default"
+                    val create = VmArray.toInt(args.getOrNull(1)) != 0
                     val opened = rmsManager.open(storeName, create)
                         ?: throw VmThrownException(VmObject("javax/microedition/rms/RecordStoreNotFoundException", hashMapOf("detailMessage" to storeName)))
                     true to VmObject("javax/microedition/rms/RecordStore", nativeObj = opened)
                 }
-                "deleteRecordStore" -> { rmsManager.delete(asJavaString(args[0]) ?: ""); true to Unit }
+                "deleteRecordStore" -> { rmsManager.delete(asJavaString(args.getOrNull(0)) ?: ""); true to Unit }
                 "listRecordStores" -> {
                     val names = rmsManager.listStores()
                     if (names.isEmpty()) true to null
@@ -2238,24 +2492,24 @@ class MidpRuntime(
                 }
                 "closeRecordStore" -> true to Unit
                 "addRecord" -> {
-                    val b = (args[0] as? VmArray)?.byteData
-                    val id = rs?.addRecord(b, VmArray.toInt(args[1]), VmArray.toInt(args[2])) ?: 1
+                    val b = (args.getOrNull(0) as? VmArray)?.byteData
+                    val id = rs?.addRecord(b, VmArray.toInt(args.getOrNull(1)), VmArray.toInt(args.getOrNull(2))) ?: 1
                     true to id
                 }
                 "setRecord" -> {
-                    val b = (args[1] as? VmArray)?.byteData
-                    rs?.setRecord(VmArray.toInt(args[0]), b, VmArray.toInt(args[2]), VmArray.toInt(args[3]))
+                    val b = (args.getOrNull(1) as? VmArray)?.byteData
+                    rs?.setRecord(VmArray.toInt(args.getOrNull(0)), b, VmArray.toInt(args.getOrNull(2)), VmArray.toInt(args.getOrNull(3)))
                     true to Unit
                 }
                 "getRecord" -> {
-                    val bytes = rs?.getRecord(VmArray.toInt(args[0])) ?: ByteArray(0)
+                    val bytes = rs?.getRecord(VmArray.toInt(args.getOrNull(0))) ?: ByteArray(0)
                     true to VmArray("B", bytes.size, byteData = bytes)
                 }
                 "getRecordSize" -> {
-                    val bytes = rs?.getRecord(VmArray.toInt(args[0]))
+                    val bytes = rs?.getRecord(VmArray.toInt(args.getOrNull(0)))
                     true to (bytes?.size ?: 0)
                 }
-                "deleteRecord" -> { rs?.deleteRecord(VmArray.toInt(args[0])); true to Unit }
+                "deleteRecord" -> { rs?.deleteRecord(VmArray.toInt(args.getOrNull(0))); true to Unit }
                 "getNumRecords" -> true to (rs?.getNumRecords() ?: 0)
                 "getSize" -> true to (rs?.getSize() ?: 0)
                 "getSizeAvailable" -> true to 1_048_576
@@ -2290,18 +2544,39 @@ class MidpRuntime(
         if (owner == "javax/microedition/media/Manager") {
             return when (name) {
                 "playTone" -> {
-                    audioPlayer.playTone(
-                        note = VmArray.toInt(args[0]),
-                        durationMs = VmArray.toInt(args[1]),
-                        volume = VmArray.toInt(args[2])
-                    )
+                    runCatching {
+                        audioPlayer.playTone(
+                            note = VmArray.toInt(args.getOrNull(0)),
+                            durationMs = VmArray.toInt(args.getOrNull(1)),
+                            volume = VmArray.toInt(args.getOrNull(2))
+                        )
+                    }
                     true to Unit
                 }
-                "createPlayer" -> true to VmObject("javax/microedition/media/Player")
+                "createPlayer" -> {
+                    val pObj = VmObject("javax/microedition/media/Player")
+                    val first = args.getOrNull(0)
+                    val ins = asInputStream(first)
+                    val rawBytes = if (ins != null) {
+                        runCatching { ins.readBytes() }.getOrNull()
+                    } else {
+                        val loc = asJavaString(first)
+                        if (loc != null && loc.startsWith("resource://", ignoreCase = true)) {
+                            lookupResource(loc.removePrefix("resource://"))
+                        } else null
+                    }
+                    val contentType = asJavaString(args.getOrNull(1)) ?: ""
+                    pObj.fields["_audioBytes"] = rawBytes
+                    pObj.fields["_contentType"] = contentType
+                    pObj.fields["_state"] = 100
+                    true to pObj
+                }
                 "getSupportedContentTypes" -> {
-                    val arr = VmArray.references("java/lang/String", 2)
+                    val arr = VmArray.references("java/lang/String", 4)
                     arr.setAt(0, "audio/midi")
-                    arr.setAt(1, "audio/x-tone-seq")
+                    arr.setAt(1, "audio/x-wav")
+                    arr.setAt(2, "audio/amr")
+                    arr.setAt(3, "audio/x-tone-seq")
                     true to arr
                 }
                 else -> false to null
@@ -2312,9 +2587,46 @@ class MidpRuntime(
             val pObj = receiver as? VmObject
             return when (name) {
                 "realize" -> { pObj?.fields?.set("_state", 200); true to Unit }
-                "prefetch" -> { pObj?.fields?.set("_state", 300); true to Unit }
+                "prefetch" -> {
+                    pObj?.fields?.set("_state", 300)
+                    val bytes = pObj?.fields?.get("_audioBytes") as? ByteArray
+                    if (bytes != null && bytes.isNotEmpty() && pObj.nativeObj == null && sandboxRootDir != null) {
+                        runCatching {
+                            val ext = when {
+                                (pObj.fields["_contentType"] as? String)?.contains("wav", ignoreCase = true) == true -> "wav"
+                                (pObj.fields["_contentType"] as? String)?.contains("amr", ignoreCase = true) == true -> "amr"
+                                else -> "mid"
+                            }
+                            val tmpFile = File.createTempFile("j2me_snd_", ".$ext", sandboxRootDir).apply { writeBytes(bytes) }
+                            synchronized(tempAudioFiles) { tempAudioFiles.add(tmpFile) }
+                            val mp = MediaPlayer().apply {
+                                setDataSource(tmpFile.absolutePath)
+                                prepare()
+                            }
+                            synchronized(activeMediaPlayers) { activeMediaPlayers.add(mp) }
+                            pObj.nativeObj = mp
+                        }.onFailure { err ->
+                            DiagnosticsLogger.log("AUDIO", "Non-fatal media prefetch fallback: ${err.message}", DiagnosticLogLevel.WARN)
+                        }
+                    }
+                    true to Unit
+                }
                 "start" -> {
                     pObj?.fields?.set("_state", 400)
+                    val mp = pObj?.nativeObj as? MediaPlayer
+                    val loopCount = (pObj?.fields?.get("_loopCount") as? Int) ?: 1
+                    val vol = (audioPlayer.volumePercent / 100f).coerceIn(0f, 1f)
+                    val allowed = audioPlayer.soundEnabled || audioPlayer.musicEnabled
+                    if (mp != null && allowed) {
+                        runCatching {
+                            mp.setVolume(vol, vol)
+                            mp.isLooping = loopCount < 0
+                            mp.seekTo(0)
+                            mp.start()
+                        }.onFailure { err ->
+                            DiagnosticsLogger.log("AUDIO", "Non-fatal media play fallback: ${err.message}", DiagnosticLogLevel.WARN)
+                        }
+                    }
                     val listener = pObj?.fields?.get("_listener") as? VmObject
                     if (listener != null) {
                         interpreter.launchBackground {
@@ -2330,31 +2642,76 @@ class MidpRuntime(
                     }
                     true to Unit
                 }
-                "stop", "deallocate" -> { pObj?.fields?.set("_state", 300); true to Unit }
-                "close" -> { pObj?.fields?.set("_state", 0); true to Unit }
-                "setLoopCount", "removePlayerListener" -> true to Unit
+                "stop", "deallocate" -> {
+                    runCatching {
+                        val mp = pObj?.nativeObj as? MediaPlayer
+                        if (mp != null && mp.isPlaying) mp.pause()
+                    }
+                    pObj?.fields?.set("_state", 300)
+                    true to Unit
+                }
+                "close" -> {
+                    runCatching {
+                        val mp = pObj?.nativeObj as? MediaPlayer
+                        if (mp != null) {
+                            if (mp.isPlaying) mp.stop()
+                            mp.release()
+                            synchronized(activeMediaPlayers) { activeMediaPlayers.remove(mp) }
+                            pObj.nativeObj = null
+                        }
+                    }
+                    pObj?.fields?.set("_state", 0)
+                    true to Unit
+                }
+                "setLoopCount" -> {
+                    pObj?.fields?.set("_loopCount", VmArray.toInt(args.getOrNull(0)))
+                    true to Unit
+                }
+                "removePlayerListener" -> true to Unit
                 "addPlayerListener" -> {
                     (args.firstOrNull() as? VmObject)?.let { pObj?.fields?.set("_listener", it) }
                     true to Unit
                 }
                 "setMediaTime" -> true to 0L
-                "getMediaTime" -> true to 0L
-                "getDuration" -> true to 1_000_000L
+                "getMediaTime" -> true to ((pObj?.nativeObj as? MediaPlayer)?.let { runCatching { it.currentPosition * 1000L }.getOrDefault(0L) } ?: 0L)
+                "getDuration" -> true to ((pObj?.nativeObj as? MediaPlayer)?.let { runCatching { it.duration * 1000L }.getOrDefault(1_000_000L) } ?: 1_000_000L)
                 "getState" -> true to (pObj?.fields?.get("_state") as? Int ?: 300)
-                "getControl" -> true to VmObject("javax/microedition/media/control/VolumeControl")
+                "getControl" -> {
+                    val ctrl = VmObject("javax/microedition/media/control/VolumeControl").apply {
+                        nativeObj = pObj?.nativeObj
+                    }
+                    true to ctrl
+                }
                 "getControls" -> true to VmArray.references("javax/microedition/media/Control", 1).apply {
-                    setAt(0, VmObject("javax/microedition/media/control/VolumeControl"))
+                    setAt(0, VmObject("javax/microedition/media/control/VolumeControl").apply { nativeObj = pObj?.nativeObj })
                 }
                 else -> false to null
             }
         }
 
         if (owner == "javax/microedition/media/control/VolumeControl") {
+            val ctrlObj = receiver as? VmObject
             return when (name) {
-                "setLevel" -> true to VmArray.toInt(args[0])
-                "getLevel" -> true to 80
-                "setMute" -> true to Unit
-                "isMuted" -> true to 0
+                "setLevel" -> {
+                    val lvl = VmArray.toInt(args.getOrNull(0)).coerceIn(0, 100)
+                    ctrlObj?.fields?.set("_level", lvl)
+                    (ctrlObj?.nativeObj as? MediaPlayer)?.let { mp ->
+                        val v = (lvl / 100f) * (audioPlayer.volumePercent / 100f)
+                        runCatching { mp.setVolume(v, v) }
+                    }
+                    true to lvl
+                }
+                "getLevel" -> true to (ctrlObj?.fields?.get("_level") as? Int ?: audioPlayer.volumePercent)
+                "setMute" -> {
+                    val muted = VmArray.toInt(args.getOrNull(0)) != 0
+                    ctrlObj?.fields?.set("_muted", muted)
+                    (ctrlObj?.nativeObj as? MediaPlayer)?.let { mp ->
+                        val v = if (muted) 0f else (audioPlayer.volumePercent / 100f)
+                        runCatching { mp.setVolume(v, v) }
+                    }
+                    true to Unit
+                }
+                "isMuted" -> true to (if (ctrlObj?.fields?.get("_muted") as? Boolean == true) 1 else 0)
                 else -> false to null
             }
         }

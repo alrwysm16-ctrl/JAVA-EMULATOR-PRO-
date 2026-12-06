@@ -94,16 +94,47 @@ enum class GraphicsQuality(
     }
 }
 
-enum class EmulatorLoadStage(
+enum class GameSessionPhase(
     val labelAr: String,
     val labelEn: String,
     val progress: Float
 ) {
-    INSPECTING_JAR("فحص ملف اللعبة...", "Inspecting game archive...", 0.15f),
-    INIT_RUNTIME("تهيئة Java Runtime...", "Initializing Java Runtime...", 0.35f),
-    LOADING_LIBRARIES("تحميل المكتبات...", "Loading APIs & libraries...", 0.55f),
-    LOADING_RESOURCES("تحميل موارد اللعبة...", "Loading game resources...", 0.78f),
-    STARTING_MIDLET("بدء تشغيل MIDlet...", "Starting MIDlet...", 0.95f)
+    IDLE("جاهز", "Idle", 0f),
+    IMPORTING("استيراد الحزمة...", "Importing package...", 0.08f),
+    VALIDATING("التحقق من ملفات JAR/JAD...", "Validating JAR/JAD package...", 0.18f),
+    EXTRACTING("فهرسة الفئات والموارد...", "Extracting classes & resources...", 0.30f),
+    INITIALIZING_RUNTIME("تهيئة بيئة Java ME...", "Initializing Java Runtime...", 0.45f),
+    LOADING_RESOURCES("تحميل موارد اللعبة والصوت...", "Loading resources & audio...", 0.60f),
+    CREATING_MIDLET("إنشاء مثيل MIDlet...", "Creating MIDlet instance...", 0.74f),
+    INITIALIZING_DISPLAY("اختبار وتجهيز شاشة العرض...", "Probing & initializing display surface...", 0.88f),
+    RUNNING("قيد التشغيل", "Running", 1.0f),
+    PAUSED("متوقف مؤقتاً", "Paused", 1.0f),
+    STOPPING("إيقاف وتنظيف الجلسة...", "Stopping & releasing session...", 0.0f),
+    ERROR("خطأ في التشغيل", "Runtime Error", 0.0f)
+}
+
+enum class GameLibraryStatus(val labelAr: String, val labelEn: String) {
+    READY("جاهزة للتشغيل", "Ready"),
+    INSPECTING("جاري الفحص", "Inspecting"),
+    PREPARING("جاري التجهيز", "Preparing"),
+    RUNNING("قيد التشغيل", "Running"),
+    INCOMPATIBLE("غير متوافقة", "Incompatible"),
+    FAILED("فشل التشغيل", "Launch Failed")
+}
+
+enum class EmulatorLoadStage(
+    val labelAr: String,
+    val labelEn: String,
+    val progress: Float,
+    val phase: GameSessionPhase
+) {
+    INSPECTING_JAR("فحص ملف اللعبة...", "Inspecting game archive...", 0.18f, GameSessionPhase.VALIDATING),
+    EXTRACTING_JAR("استخراج الفئات والموارد...", "Extracting archive entries...", 0.32f, GameSessionPhase.EXTRACTING),
+    INIT_RUNTIME("تهيئة Java Runtime...", "Initializing Java Runtime...", 0.48f, GameSessionPhase.INITIALIZING_RUNTIME),
+    LOADING_LIBRARIES("تحميل المكتبات والواجهات...", "Loading APIs & libraries...", 0.62f, GameSessionPhase.LOADING_RESOURCES),
+    LOADING_RESOURCES("تحميل موارد اللعبة...", "Loading game resources...", 0.74f, GameSessionPhase.CREATING_MIDLET),
+    PROBING_DISPLAY("اختبار وتجهيز شاشة العرض...", "Probing display & graphics surface...", 0.88f, GameSessionPhase.INITIALIZING_DISPLAY),
+    STARTING_MIDLET("بدء تشغيل MIDlet...", "Starting MIDlet...", 0.95f, GameSessionPhase.CREATING_MIDLET)
 }
 
 data class EmulationConfig(

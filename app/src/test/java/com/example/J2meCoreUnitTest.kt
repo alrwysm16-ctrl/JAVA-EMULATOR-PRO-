@@ -5,6 +5,7 @@ import com.example.j2me.engine.CrashReportManager
 import com.example.j2me.engine.DiagnosticLogLevel
 import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.engine.EmulationConfig
+import com.example.j2me.engine.GameSessionPhase
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.engine.PerGameOverride
 import com.example.j2me.parser.JarPackageParser
@@ -153,5 +154,52 @@ class J2meCoreUnitTest {
         obj.monitorLock.unlock()
         assertFalse(obj.monitorLock.isHeldByCurrentThread)
         assertNull(obj.fields["missing"])
+    }
+
+    @Test
+    fun gameSessionPhaseCoversAllTwelveLifecycleStates() {
+        val expected = setOf(
+            GameSessionPhase.IDLE,
+            GameSessionPhase.IMPORTING,
+            GameSessionPhase.VALIDATING,
+            GameSessionPhase.EXTRACTING,
+            GameSessionPhase.INITIALIZING_RUNTIME,
+            GameSessionPhase.LOADING_RESOURCES,
+            GameSessionPhase.CREATING_MIDLET,
+            GameSessionPhase.INITIALIZING_DISPLAY,
+            GameSessionPhase.RUNNING,
+            GameSessionPhase.PAUSED,
+            GameSessionPhase.STOPPING,
+            GameSessionPhase.ERROR
+        )
+        assertEquals(12, GameSessionPhase.entries.size)
+        assertEquals(expected, GameSessionPhase.entries.toSet())
+    }
+
+    @Test
+    fun diagnosticsBuildFormattedReportIncludesTelemetryAndLogs() {
+        DiagnosticsLogger.clearLogs()
+        DiagnosticsLogger.updateSnapshot {
+            it.copy(
+                runtimeStatus = "RUNNING",
+                sessionStatus = "RUNNING",
+                initializationStage = "Running",
+                gpuEglStatus = "OpenGL ES 2.0 Test",
+                renderingStatus = "Active 60 FPS",
+                currentGameTitle = "Snake Neon",
+                currentGameId = "snake_neon",
+                currentMidletClass = "SnakeMidlet",
+                lastError = "SampleNotice"
+            )
+        }
+        DiagnosticsLogger.log("TEST-TAG", "Formatted report smoke log")
+        val report = DiagnosticsLogger.buildFormattedReport(emptyList(), "Xbox Controller")
+        assertTrue(report.contains("JAVA EMULATOR PRO DIAGNOSTICS REPORT"))
+        assertTrue(report.contains("Runtime Status: RUNNING"))
+        assertTrue(report.contains("GPU / EGL Status: OpenGL ES 2.0 Test"))
+        assertTrue(report.contains("Current MIDlet: SnakeMidlet"))
+        assertTrue(report.contains("Gamepad: Xbox Controller"))
+        assertTrue(report.contains("Formatted report smoke log"))
+        DiagnosticsLogger.clearLogs()
     }
 }

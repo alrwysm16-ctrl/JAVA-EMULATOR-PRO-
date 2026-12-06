@@ -522,6 +522,69 @@ class MidpGraphics(val bitmap: Bitmap) {
         raw.bitmap.recycle()
     }
 
+    fun getPixelsInt(
+        pixels: IntArray,
+        offset: Int,
+        scanlength: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int
+    ) {
+        if (width <= 0 || height <= 0 || bitmap.isRecycled || pixels.isEmpty()) return
+        val sx = (x + translateX).coerceIn(0, bitmap.width)
+        val sy = (y + translateY).coerceIn(0, bitmap.height)
+        val sw = width.coerceAtMost(bitmap.width - sx)
+        val sh = height.coerceAtMost(bitmap.height - sy)
+        if (sw <= 0 || sh <= 0) return
+        val tmp = IntArray(sw * sh)
+        bitmap.getPixels(tmp, 0, sw, sx, sy, sw, sh)
+        for (row in 0 until sh) {
+            val dstRow = offset + row * scanlength
+            for (col in 0 until sw) {
+                val di = dstRow + col
+                if (di in pixels.indices) pixels[di] = tmp[row * sw + col]
+            }
+        }
+    }
+
+    fun getPixelsShort(
+        pixels: IntArray,
+        offset: Int,
+        scanlength: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        format: Int
+    ) {
+        if (width <= 0 || height <= 0 || bitmap.isRecycled || pixels.isEmpty()) return
+        val sx = (x + translateX).coerceIn(0, bitmap.width)
+        val sy = (y + translateY).coerceIn(0, bitmap.height)
+        val sw = width.coerceAtMost(bitmap.width - sx)
+        val sh = height.coerceAtMost(bitmap.height - sy)
+        if (sw <= 0 || sh <= 0) return
+        val tmp = IntArray(sw * sh)
+        bitmap.getPixels(tmp, 0, sw, sx, sy, sw, sh)
+        for (row in 0 until sh) {
+            val dstRow = offset + row * scanlength
+            for (col in 0 until sw) {
+                val di = dstRow + col
+                if (di !in pixels.indices) continue
+                val argb = tmp[row * sw + col]
+                val a = (argb ushr 24) and 0xFF
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+                pixels[di] = when (format) {
+                    4444 -> (((a ushr 4) shl 12) or ((r ushr 4) shl 8) or ((g ushr 4) shl 4) or (b ushr 4))
+                    555 -> ((if (a >= 128) 0x8000 else 0) or ((r ushr 3) shl 10) or ((g ushr 3) shl 5) or (b ushr 3))
+                    else -> (((r ushr 3) shl 11) or ((g ushr 2) shl 5) or (b ushr 3))
+                }
+            }
+        }
+    }
+
     fun copyArea(xSrc: Int, ySrc: Int, w: Int, h: Int, xDest: Int, yDest: Int, anchor: Int) {
         val sx = (xSrc + translateX).coerceIn(0, bitmap.width)
         val sy = (ySrc + translateY).coerceIn(0, bitmap.height)

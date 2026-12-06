@@ -379,7 +379,7 @@ private class M3gEglRenderer {
     private var softwareFallback: M3gSoftwareRasterizer? = null
 
     fun beginFrame(w: Int, h: Int, existingBitmap: Bitmap?, depthEnabled: Boolean) {
-        if (eglUnavailable) {
+        if (eglUnavailable || glExecutor.isShutdown) {
             ensureSoftware(w, h, existingBitmap, depthEnabled)
             return
         }
@@ -408,7 +408,7 @@ private class M3gEglRenderer {
     }
 
     fun clear(bg: M3gBackground?, w: Int, h: Int, depthEnabled: Boolean) {
-        if (eglUnavailable) {
+        if (eglUnavailable || glExecutor.isShutdown) {
             softwareFallback?.clear(bg, depthEnabled)
             return
         }
@@ -454,7 +454,7 @@ private class M3gEglRenderer {
         viewportW: Int,
         viewportH: Int
     ) {
-        if (eglUnavailable) {
+        if (eglUnavailable || glExecutor.isShutdown) {
             softwareFallback?.drawMeshSubmesh(item, viewMatrix, projMatrix, lights, depthBufferEnabled)
             return
         }
@@ -471,7 +471,7 @@ private class M3gEglRenderer {
     }
 
     fun finishFramePixels(w: Int, h: Int): IntArray? {
-        if (eglUnavailable) {
+        if (eglUnavailable || glExecutor.isShutdown) {
             return softwareFallback?.finishPixels()
         }
         return try {

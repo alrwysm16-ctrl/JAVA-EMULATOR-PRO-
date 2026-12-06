@@ -13,13 +13,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.gamepad.GamepadLiveState
 import com.example.j2me.engine.CrashReport
 import com.example.j2me.engine.DiagnosticLogEntry
 import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.GraphicsSurfaceProbeResult
 import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
 import com.example.ui.AppStrings
 import com.example.ui.SelfTestResultItem
@@ -48,11 +51,18 @@ fun DiagnosticsScreen(
     onRunSelfTests: () -> Unit,
     onDeleteCrashReport: (String) -> Unit,
     onClearCrashReports: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    graphicsTestResult: GraphicsSurfaceProbeResult? = null,
+    isRunningGraphicsTest: Boolean = false,
+    onRunGraphicsTest: () -> Unit = {},
+    onBuildReportText: () -> String = { "" },
+    onExportReport: () -> Unit = {},
+    onNotify: (String) -> Unit = {}
 ) {
     val ar = strings.isArabic
     val formatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM) }
     var expandedCrashId by remember { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboardManager.current
 
     LaunchedEffect(Unit) {
         onRefresh()
@@ -88,18 +98,32 @@ fun DiagnosticsScreen(
             item {
                 NeonCard(accentColor = CyberCyan) {
                     Text(
-                        text = if (ar) "حالة المحرك والذاكرة" else "Runtime & Hardware Telemetry",
+                        text = if (ar) "تشخيص بيئة الجافا والرسوميات" else "JAVA RUNTIME DIAGNOSTICS",
                         style = MaterialTheme.typography.titleMedium,
                         color = CyberCyan,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(Modifier.height(8.dp))
                     DiagRow(if (ar) "إصدار البيئة" else "Runtime Version", snapshot.runtimeVersion)
+                    DiagRow(if (ar) "حالة البيئة" else "Runtime Status", snapshot.runtimeStatus)
+                    DiagRow(if (ar) "حالة الجلسة" else "Game Session Status", snapshot.sessionStatus)
+                    DiagRow(if (ar) "مرحلة التهيئة" else "Initialization Stage", snapshot.initializationStage)
                     DiagRow(if (ar) "معالج الرسوميات" else "Graphics Backend", snapshot.graphicsBackend)
+                    DiagRow(if (ar) "حالة GPU / EGL" else "GPU / EGL Status", snapshot.gpuEglStatus)
+                    DiagRow(if (ar) "حالة العرض" else "Rendering Status", snapshot.renderingStatus)
                     DiagRow(
-                        if (ar) "الذاكرة المستخدمة" else "Memory Status",
+                        if (ar) "الذاكرة المستخدمة" else "Memory Usage",
                         "${snapshot.heapUsedMb} MB / ${snapshot.heapMaxMb} MB"
                     )
+                    DiagRow(
+                        if (ar) "اللعبة الحالية" else "Current Game",
+                        snapshot.currentGameTitle.ifBlank { if (ar) "لا توجد لعبة نشطة" else "Idle" }
+                    )
+                    if (snapshot.currentMidletClass.isNotBlank()) {
+                        DiagRow(if (ar) "فئة MIDlet الحالية" else "Current MIDlet", snapshot.currentMidletClass)
+                    }
+                    DiagRow(if (ar) "ملف التوافق النشط" else "Active Profile", snapshot.activeProfile)
+                    DiagRow(if (ar) "سرعة الإطارات" else "Current FPS", "${snapshot.currentFps} FPS")
                     DiagRow(
                         if (ar) "يد التحكم Gamepad" else "Gamepad Status",
                         if (gamepadState.connectedDevices.isEmpty()) {
@@ -108,19 +132,49 @@ fun DiagnosticsScreen(
                             gamepadState.connectedDevices.joinToString(", ") { it.name }
                         }
                     )
-                    DiagRow(
-                        if (ar) "اللعبة الحالية" else "Current Game",
-                        snapshot.currentGameTitle.ifBlank { if (ar) "لا توجد لعبة نشطة" else "Idle" }
-                    )
-                    DiagRow(if (ar) "ملف التوافق النشط" else "Active Profile", snapshot.activeProfile)
-                    DiagRow(if (ar) "سرعة الإطارات" else "Current FPS", "${snapshot.currentFps} FPS")
                     if (snapshot.lastError.isNotBlank()) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${if (ar) "آخر خطأ:" else "Last Error:"} ${snapshot.lastError}",
+                            text = "${if (ar) "آخر خطأ:" else "Last Exception:"} ${snapshot.lastError}",
                             style = MaterialTheme.typography.labelSmall,
                             color = CoralAlert
                         )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val text = onBuildReportText()
+                                if (text.isNotBlank()) {
+                                    clipboard.setText(AnnotatedString(text))
+                                    onNotify(if (ar) "تم نسخ تقرير الأعطال والسجل" else "Error report copied")
+                                }
+                            },
+                            modifier = Modifier.testTag("diagnostics_copy_report_btn")
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (ar) "نسخ التقرير" else "Copy Error Report", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onExportReport,
+                            modifier = Modifier.testTag("diagnostics_export_log_btn")
+                        ) {
+                            Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (ar) "تصدير السجل" else "Export Log", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onClearLogs,
+                            modifier = Modifier.testTag("diagnostics_clear_logs_btn")
+                        ) {
+                            Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp), tint = CoralAlert)
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (ar) "مسح السجل" else "Clear Logs", color = CoralAlert, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -129,7 +183,7 @@ fun DiagnosticsScreen(
             item {
                 NeonCard {
                     Text(
-                        text = if (ar) "الواجهات والمكتبات المدعومة" else "Supported J2ME APIs",
+                        text = if (ar) "الواجهات والمكتبات المتاحة" else "Available J2ME APIs",
                         style = MaterialTheme.typography.titleMedium,
                         color = NeonEmerald,
                         fontWeight = FontWeight.Bold
@@ -146,37 +200,84 @@ fun DiagnosticsScreen(
                 }
             }
 
-            // 3. Interactive Self-Test Runner
+            // 3. Interactive Graphics & Runtime Self-Test Runner
             item {
                 NeonCard(accentColor = RetroGold, modifier = Modifier.testTag("diagnostics_selftest_card")) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (ar) "الاختبار الذاتي للمحاكي" else "Engine Self-Test Suite",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = RetroGold,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = if (ar) "فحص فعلي لـ VM و M3G و JAD و RMS والذاكرة"
-                                else "Live checks for VM, M3G, JAD, RMS, and memory",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Button(
-                            onClick = onRunSelfTests,
-                            enabled = !isRunningSelfTests,
-                            modifier = Modifier.testTag("diagnostics_run_selftest_btn")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (ar) "اختبارات المحرك والشاشة" else "Graphics & Runtime Self-Tests",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = RetroGold,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (ar) "اختبار فعلي لتهيئة الشاشة، OpenGL/EGL، VM، M3G، JAD، RMS والذاكرة"
+                            else "Live probes for Graphics Surface, OpenGL/EGL, VM, M3G, JAD, RMS, and memory",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (isRunningSelfTests) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
-                            } else {
-                                Text(if (ar) "تشغيل الفحص" else "Run Tests", maxLines = 1)
+                            OutlinedButton(
+                                onClick = onRunGraphicsTest,
+                                enabled = !isRunningGraphicsTest,
+                                modifier = Modifier.testTag("diagnostics_test_graphics_btn")
+                            ) {
+                                if (isRunningGraphicsTest) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Filled.Monitor, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (ar) "اختبار الشاشة" else "Test Graphics", maxLines = 1)
+                                }
+                            }
+                            Button(
+                                onClick = onRunSelfTests,
+                                enabled = !isRunningSelfTests,
+                                modifier = Modifier.testTag("diagnostics_run_selftest_btn")
+                            ) {
+                                if (isRunningSelfTests) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                } else {
+                                    Icon(Icons.Filled.PlayCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (ar) "اختبار بيئة الجافا" else "Test Runtime", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+
+                    graphicsTestResult?.let { probe ->
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (probe.framebufferOk) Icons.Filled.CheckCircle else Icons.Filled.Error,
+                                contentDescription = null,
+                                tint = if (probe.framebufferOk) NeonEmerald else CoralAlert,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (probe.framebufferOk) {
+                                        if (ar) "اختبار الرسوميات والشاشة: ناجح (${probe.elapsedMs} ms)"
+                                        else "Graphics Surface Probe: PASSED (${probe.elapsedMs} ms)"
+                                    } else {
+                                        if (ar) "اختبار الرسوميات والشاشة: فشل"
+                                        else "Graphics Surface Probe: FAILED"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (probe.framebufferOk) NeonEmerald else CoralAlert
+                                )
+                                Text(
+                                    text = "${probe.activeBackendLabel} • ${probe.detail}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }

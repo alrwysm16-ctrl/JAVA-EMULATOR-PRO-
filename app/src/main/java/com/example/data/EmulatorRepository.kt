@@ -14,11 +14,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
 
 sealed interface ImportResult {
-    data class Success(val game: GameEntity) : ImportResult
+    data class Success(val game: GameEntity, val alreadyExists: Boolean = false) : ImportResult
     data class Error(val message: String) : ImportResult
 }
 
@@ -99,8 +102,14 @@ class EmulatorRepository(
     ): ImportResult = withContext(Dispatchers.IO) {
         runCatching {
             val fileName = resolveFileName(uri) ?: "game.jar"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext ImportResult.Error("Unable to read selected file")
+            val maxBytes = if (fileName.lowercase().endsWith(".jad")) 2 * 1024 * 1024 else MAX_IMPORT_JAR_BYTES
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                readStreamBounded(stream, maxBytes)
+            } ?: return@withContext ImportResult.Error("Unable to read selected file")
+
+            if (bytes.isEmpty()) {
+                return@withContext ImportResult.Error("Selected file is empty (0 bytes)")
+            }
 
             if (fileName.lowercase().endsWith(".jad")) {
                 val jadMap = JarPackageParser.parseJadText(bytes.toString(Charsets.UTF_8))
@@ -108,6 +117,22 @@ class EmulatorRepository(
                 return@withContext ImportResult.Error(
                     "JAD parsed ($name). Select the matching .JAR file to launch or import."
                 )
+            }
+
+            if (bytes.size < 2 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+                return@withContext ImportResult.Error("Selected file is not a valid JAR/ZIP archive (missing PK header)")
+            }
+
+            // Duplicate check against existing local JARs by SHA-256 content hash
+            val incomingHash = sha256Hex(bytes)
+            val existingLocal = gameDao.getAllOnce().firstOrNull { g ->
+                !g.isBuiltIn && g.localJarPath?.let { path ->
+                    val f = File(path)
+                    f.exists() && f.length() == bytes.size.toLong() && sha256Hex(f.readBytes()) == incomingHash
+                } == true
+            }
+            if (existingLocal != null) {
+                return@withContext ImportResult.Success(existingLocal, alreadyExists = true)
             }
 
             val parsed = JarPackageParser.parseJarBytes(
@@ -150,7 +175,7 @@ class EmulatorRepository(
                 addedAt = System.currentTimeMillis()
             )
             gameDao.upsert(game)
-            ImportResult.Success(game)
+            ImportResult.Success(game, alreadyExists = false)
         }.getOrElse { t ->
             ImportResult.Error(t.message ?: "Invalid JAR package")
         }
@@ -187,10 +212,14 @@ class EmulatorRepository(
             val existing = gameDao.getById(gameId)
                 ?: return@withContext importJarOrJadFromUri(uri, pairedJadAttributes)
             val fileName = resolveFileName(uri) ?: "${existing.title}.jar"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext ImportResult.Error("Unable to read selected file")
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                readStreamBounded(stream, MAX_IMPORT_JAR_BYTES)
+            } ?: return@withContext ImportResult.Error("Unable to read selected file")
             if (fileName.lowercase().endsWith(".jad")) {
                 return@withContext ImportResult.Error("Select the matching .JAR file to replace this game.")
+            }
+            if (bytes.size < 2 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+                return@withContext ImportResult.Error("Selected file is not a valid JAR/ZIP archive (missing PK header)")
             }
             val parsed = JarPackageParser.parseJarBytes(
                 jarBytes = bytes,
@@ -425,5 +454,30 @@ class EmulatorRepository(
     private fun dirSize(dir: File): Long {
         if (!dir.exists()) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    private fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException("File exceeds maximum supported JAR size (${maxBytes / (1024 * 1024)} MB)")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        const val MAX_IMPORT_JAR_BYTES = 64 * 1024 * 1024
     }
 }

@@ -17,6 +17,8 @@ import com.example.data.VirtualButtonId
 import com.example.gamepad.GamepadControllerManager
 import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.GameSessionPhase
+import com.example.j2me.engine.GraphicsSurfaceProbe
 import com.example.j2me.engine.J2meEngine
 import com.example.j2me.m3g.M3gConstants
 import com.example.j2me.m3g.M3gGraphics3D
@@ -24,10 +26,12 @@ import com.example.j2me.m3g.M3gLoader
 import com.example.j2me.m3g.M3gWorld
 import com.example.j2me.midp.AudioTonePlayer
 import com.example.j2me.midp.MidpGraphics
+import com.example.j2me.midp.MidpImage
 import com.example.j2me.midp.MidpRuntime
 import com.example.j2me.midp.RecordStoreManager
 import com.example.j2me.parser.CompatibilityStatus
 import com.example.j2me.parser.JarPackageParser
+import com.example.j2me.vm.VmArray
 import com.example.j2me.vm.VmInterpreter
 import com.example.j2me.vm.VmObject
 import com.example.j2me.vm.VmThrownException
@@ -1131,6 +1135,198 @@ class J2meEngineAndUiTest {
         composeRule.onNodeWithTag("diagnostics_list")
             .performScrollToNode(androidx.compose.ui.test.hasTestTag("diagnostics_logs_section"))
         composeRule.onNodeWithTag("diagnostics_logs_section").assertIsDisplayed()
+    }
+
+    @Test
+    fun graphicsSurfaceProbeVerifiesBitmapRenderingCleanly() {
+        val result = GraphicsSurfaceProbe.runProbe(128, 160)
+        assertTrue("Expected software framebuffer probe to pass: ${result.detail}", result.framebufferOk)
+        assertTrue(result.activeBackendLabel.isNotBlank())
+        assertTrue(result.elapsedMs >= 1L)
+    }
+
+    @Test
+    fun engineRapidStartStopRestartAndResetDoNotCrash() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = J2meEngine(context)
+        val snakeBytes = context.assets.open("games/snake_neon.jar").use { it.readBytes() }
+        val tetrisBytes = context.assets.open("games/brick_tetris.jar").use { it.readBytes() }
+
+        // Rapid start -> restart -> stop -> switch to another game -> resetEngine
+        engine.startJar("rapid_1", snakeBytes)
+        Thread.sleep(50L)
+        engine.restart()
+        Thread.sleep(40L)
+        engine.stop()
+        assertEquals(GameSessionPhase.IDLE, engine.sessionPhase.value)
+        assertNull(engine.frameBitmap.value)
+
+        engine.startJar("rapid_2", tetrisBytes)
+        val deadline = System.currentTimeMillis() + 4500L
+        while (System.currentTimeMillis() < deadline && engine.frameBitmap.value == null) {
+            Thread.sleep(40L)
+        }
+        val bmp = engine.frameBitmap.value
+        assertNotNull("Expected Tetris frame after rapid switching", bmp)
+        assertFalse("Exposed frame bitmap must never be recycled", bmp!!.isRecycled)
+
+        engine.resetEngine()
+        assertTrue(engine.sessionState.value is EmulatorSessionState.Idle)
+        assertEquals(GameSessionPhase.IDLE, engine.sessionPhase.value)
+        assertNull(engine.frameBitmap.value)
+    }
+
+    @Test
+    fun engineWatchdogTransitionsToErrorWhenMidletNeverRenders() {
+        // Real bytecode MIDlet whose startApp() returns immediately without calling Display.setCurrent or drawing
+        val silentMidlet = SimpleClassBuilder("com/silent/SilentMidlet", "javax/microedition/midlet/MIDlet").apply {
+            val cInit = addMethodRef("javax/microedition/midlet/MIDlet", "<init>", "()V")
+            addMethod("<init>", "()V") { aload(0); invokespecial(cInit); vreturn() }
+            addMethod("startApp", "()V") { vreturn() }
+            addMethod("pauseApp", "()V") { vreturn() }
+            addMethod("destroyApp", "(Z)V") { vreturn() }
+        }.build()
+        val jar = packageSingleClassJar("Silent Midlet", "com.silent.SilentMidlet", silentMidlet)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = J2meEngine(context)
+        engine.startJar("silent_midlet", jar)
+
+        val deadline = System.currentTimeMillis() + 7500L
+        while (System.currentTimeMillis() < deadline && engine.sessionState.value !is EmulatorSessionState.Error) {
+            Thread.sleep(100L)
+        }
+        val st = engine.sessionState.value
+        assertTrue("Expected watchdog to emit Error instead of endless spinner, got $st", st is EmulatorSessionState.Error)
+        assertEquals(GameSessionPhase.ERROR, engine.sessionPhase.value)
+        engine.resetEngine()
+    }
+
+    @Test
+    fun midpRuntimeStaticFieldsDirectGraphicsPixelsAndReleaseAllKeys() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val vm = VmInterpreter(emptyMap(), scope)
+        val runtime = MidpRuntime(
+            interpreter = vm,
+            screenWidth = 240,
+            screenHeight = 320,
+            resources = emptyMap(),
+            appProperties = emptyMap(),
+            rmsManager = RecordStoreManager(File(context.cacheDir, "test_rms_rt")),
+            audioPlayer = AudioTonePlayer(scope),
+            onFrameReady = {},
+            onVibrate = {},
+            onNotifyDestroyed = {}
+        )
+
+        assertEquals(Int.MAX_VALUE, runtime.resolveBuiltInStaticField("java/lang/Integer", "MAX_VALUE"))
+        assertEquals(Long.MAX_VALUE, runtime.resolveBuiltInStaticField("java/lang/Long", "MAX_VALUE"))
+        assertEquals(-7, runtime.resolveBuiltInStaticField("com/nokia/mid/ui/FullCanvas", "KEY_SOFTKEY2"))
+        assertEquals(4, runtime.resolveBuiltInStaticField("javax/microedition/lcdui/Command", "OK"))
+
+        // Class.forName on unsupported optional vendor API must throw ClassNotFoundException
+        var threwCnf = false
+        try {
+            runtime.invokeNative(
+                "java/lang/Class",
+                "forName",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                null,
+                listOf("com.mascotcapsule.micro3d.v3.Graphics3D")
+            )
+        } catch (_: VmThrownException) {
+            threwCnf = true
+        }
+        assertTrue("Class.forName must throw ClassNotFoundException for unsupported vendor API", threwCnf)
+
+        // DirectUtils.createImage(w, h, argb) + DirectGraphics.getPixels
+        val (_, imgObj) = runtime.invokeNative(
+            "com/nokia/mid/ui/DirectUtils",
+            "createImage",
+            "(III)Ljavax/microedition/lcdui/Image;",
+            null,
+            listOf(8, 8, 0xFF123456.toInt())
+        )
+        val vmImg = imgObj as VmObject
+        val imgBmp = (vmImg.nativeObj as MidpImage).bitmap
+        assertEquals(0xFF123456.toInt(), imgBmp.getPixel(4, 4))
+
+        val (_, gfxObj) = runtime.invokeNative(
+            "javax/microedition/lcdui/Image",
+            "getGraphics",
+            "()Ljavax/microedition/lcdui/Graphics;",
+            vmImg,
+            emptyList()
+        )
+        val (_, dgObj) = runtime.invokeNative(
+            "com/nokia/mid/ui/DirectUtils",
+            "getDirectGraphics",
+            "(Ljavax/microedition/lcdui/Graphics;)Lcom/nokia/mid/ui/DirectGraphics;",
+            null,
+            listOf(gfxObj)
+        )
+        val pixelsOut = VmArray("I", 4, intData = IntArray(4))
+        runtime.invokeNative(
+            "com/nokia/mid/ui/DirectGraphics",
+            "getPixels",
+            "([IIIIIII)V",
+            dgObj,
+            listOf(pixelsOut, 0, 2, 0, 0, 2, 2, 8888)
+        )
+        assertEquals(0xFF123456.toInt(), pixelsOut.intData!![0])
+
+        // Non-sticky key release
+        runtime.handleKeyDown(-5)
+        assertTrue(runtime.keyStatesBitmask != 0)
+        runtime.releaseAllKeys()
+        assertEquals(0, runtime.keyStatesBitmask)
+
+        runtime.release()
+        scope.cancel()
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test
+    fun uiDiagnosticsScreenHasGraphicsTestCopyAndExportButtons() {
+        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
+                .fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("home_screen"))
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("welcome_later_btn"))
+                .fetchSemanticsNodes().isNotEmpty()
+        ) {
+            composeRule.onNodeWithTag("welcome_later_btn").performScrollTo().performClick()
+            composeRule.waitForIdle()
+        }
+
+        composeRule.onNodeWithTag("nav_settings").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("settings_diagnostics_btn"))
+        composeRule.onNodeWithTag("settings_diagnostics_btn").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("diagnostics_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("diagnostics_copy_report_btn"))
+        composeRule.onNodeWithTag("diagnostics_copy_report_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_export_log_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagnostics_clear_logs_btn").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("diagnostics_list")
+            .performScrollToNode(androidx.compose.ui.test.hasTestTag("diagnostics_test_graphics_btn"))
+        composeRule.onNodeWithTag("diagnostics_test_graphics_btn").assertIsDisplayed().performClick()
+
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasText("PASSED", substring = true))
+                .fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodes(androidx.compose.ui.test.hasText("ناجح", substring = true))
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
     }
 }
 

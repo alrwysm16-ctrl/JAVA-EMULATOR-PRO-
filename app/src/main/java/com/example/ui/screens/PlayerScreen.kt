@@ -39,11 +39,15 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ControllerMode
 import com.example.data.ScalingMode
 import com.example.j2me.engine.CompatibilityProfile
 import com.example.j2me.engine.EmulatorSessionState
+import com.example.j2me.engine.GameSessionPhase
 import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.PerGameOverride
 import com.example.ui.AppStrings
@@ -114,6 +118,20 @@ fun PlayerScreen(
             else controller.show(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {}
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.onAppBackgrounded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.engine.releaseAllKeys()
+        }
     }
 
     DisposableEffect(Unit) {
@@ -235,7 +253,11 @@ fun PlayerScreen(
                         onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
                         onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                         onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
-                        onRetry = { viewModel.engine.restart() }
+                        onRetry = { viewModel.engine.restart() },
+                        onStopAndReset = {
+                            viewModel.stopAndResetEngine()
+                            onExitPlayer()
+                        }
                     )
                 }
 
@@ -290,7 +312,11 @@ fun PlayerScreen(
                             onPointerDown = { x, y -> viewModel.engine.sendPointerDown(x, y) },
                             onPointerDrag = { x, y -> viewModel.engine.sendPointerDrag(x, y) },
                             onPointerUp = { x, y -> viewModel.engine.sendPointerUp(x, y) },
-                            onRetry = { viewModel.engine.restart() }
+                            onRetry = { viewModel.engine.restart() },
+                            onStopAndReset = {
+                                viewModel.stopAndResetEngine()
+                                onExitPlayer()
+                            }
                         )
                     }
                     if (showVirtualButtons) {
@@ -470,12 +496,24 @@ fun PlayerScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showQuickMenu = false
-                    viewModel.stopAndCloseGame()
-                    onExitPlayer()
-                }) {
-                    Text(if (strings.isArabic) "إغلاق اللعبة" else "Exit Game", color = CoralAlert)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            showQuickMenu = false
+                            viewModel.stopAndResetEngine()
+                            onExitPlayer()
+                        },
+                        modifier = Modifier.testTag("player_menu_reset_btn")
+                    ) {
+                        Text(if (strings.isArabic) "إعادة ضبط المحرك" else "Reset Engine", color = RetroGold)
+                    }
+                    TextButton(onClick = {
+                        showQuickMenu = false
+                        viewModel.stopAndCloseGame()
+                        onExitPlayer()
+                    }) {
+                        Text(if (strings.isArabic) "إغلاق اللعبة" else "Exit Game", color = CoralAlert)
+                    }
                 }
             }
         )
@@ -626,7 +664,8 @@ private fun J2meDisplayViewport(
     onPointerDown: (Int, Int) -> Unit,
     onPointerDrag: (Int, Int) -> Unit,
     onPointerUp: (Int, Int) -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onStopAndReset: () -> Unit
 ) {
     val shape = RoundedCornerShape(if (crtFilter) 24.dp else 12.dp)
     val density = LocalDensity.current
@@ -657,29 +696,56 @@ private fun J2meDisplayViewport(
                         Spacer(Modifier.height(6.dp))
                     }
                     Text(
-                        text = if (strings.isArabic) session.stage.labelAr else session.stage.labelEn,
+                        text = if (strings.isArabic) session.phase.labelAr else session.phase.labelEn,
                         color = CyberCyan,
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(
-                        progress = { session.stage.progress },
-                        modifier = Modifier.fillMaxWidth(0.7f),
+                        progress = { session.phase.progress.coerceAtLeast(session.stage.progress) },
+                        modifier = Modifier.fillMaxWidth(0.72f),
                         color = CyberCyan
                     )
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedButton(
+                        onClick = onStopAndReset,
+                        modifier = Modifier.testTag("player_stop_reset_btn")
+                    ) {
+                        Text(
+                            text = if (strings.isArabic) "إيقاف وإعادة ضبط المحرك" else "Stop & Reset Engine",
+                            color = CoralAlert,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
             is EmulatorSessionState.Error -> {
                 NeonCard(modifier = Modifier.padding(16.dp), accentColor = CoralAlert) {
                     Text(if (strings.isArabic) "تعذر تشغيل اللعبة" else "MIDlet Runtime Error", color = CoralAlert, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "${if (strings.isArabic) "المرحلة:" else "Stage:"} ${session.stage}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RetroGold
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text(session.message, style = MaterialTheme.typography.bodyMedium, color = Color.White)
-                    Spacer(Modifier.height(10.dp))
-                    Button(onClick = onRetry) { Text(if (strings.isArabic) "إعادة المحاولة" else "Retry") }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = onRetry, modifier = Modifier.weight(1f)) {
+                            Text(if (strings.isArabic) "إعادة المحاولة" else "Retry", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onStopAndReset,
+                            modifier = Modifier.weight(1f).testTag("player_error_reset_btn")
+                        ) {
+                            Text(if (strings.isArabic) "إيقاف وإعادة ضبط" else "Stop & Reset", color = CoralAlert, maxLines = 1)
+                        }
+                    }
                 }
             }
             else -> {
-                if (frameBitmap != null) {
+                if (frameBitmap != null && !frameBitmap.isRecycled) {
                     val filterQuality = if (smoothScaling && scalingMode != ScalingMode.PIXEL_PERFECT) {
                         FilterQuality.Medium
                     } else {
@@ -694,7 +760,15 @@ private fun J2meDisplayViewport(
                         val imageModifier = when (scalingMode) {
                             ScalingMode.STRETCH_FULL -> Modifier.fillMaxSize()
                             ScalingMode.FIT_SCREEN -> Modifier.fillMaxSize()
-                            ScalingMode.KEEP_ASPECT -> Modifier.fillMaxHeight().aspectRatio(fw / fh, matchHeightConstraintsFirst = true)
+                            ScalingMode.KEEP_ASPECT -> {
+                                val fitScale = minOf(boxW / fw, boxH / fh)
+                                with(density) {
+                                    Modifier.size(
+                                        width = (fw * fitScale).toDp(),
+                                        height = (fh * fitScale).toDp()
+                                    )
+                                }
+                            }
                             ScalingMode.PIXEL_PERFECT -> {
                                 val intScale = floor(minOf(boxW / fw, boxH / fh)).toInt().coerceAtLeast(1)
                                 with(density) {

@@ -24,6 +24,7 @@ import com.example.data.GameCategory
 import com.example.data.GameEntity
 import com.example.data.OnlineCatalogItem
 import com.example.data.StorageStats
+import com.example.j2me.engine.GameLibraryStatus
 import com.example.ui.AppStrings
 import com.example.ui.GameSortOrder
 import com.example.ui.components.DetailedGameCard
@@ -59,7 +60,8 @@ fun GamesLibraryScreen(
     onRenameGame: (GameEntity, String) -> Unit,
     onDeleteGame: (GameEntity) -> Unit,
     onChangeCover: (GameEntity) -> Unit,
-    onReimportJar: (GameEntity) -> Unit = {}
+    onReimportJar: (GameEntity) -> Unit = {},
+    gameStatuses: Map<String, GameLibraryStatus> = emptyMap()
 ) {
     var renameTarget by remember { mutableStateOf<GameEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -202,7 +204,8 @@ fun GamesLibraryScreen(
                             strings = strings,
                             onPlay = { onPlayGame(game) },
                             onFavorite = { onToggleFavorite(game) },
-                            onInfo = { onShowInfo(game) }
+                            onInfo = { onShowInfo(game) },
+                            status = gameStatuses[game.id] ?: GameLibraryStatus.READY
                         )
                         if (showLocalActions && !game.isBuiltIn) {
                             FlowRow(
@@ -273,7 +276,8 @@ fun FavoritesScreen(
     onPlayGame: (GameEntity) -> Unit,
     onToggleFavorite: (GameEntity) -> Unit,
     onShowInfo: (GameEntity) -> Unit,
-    onOpenOnlineUrl: (String) -> Unit
+    onOpenOnlineUrl: (String) -> Unit,
+    gameStatuses: Map<String, GameLibraryStatus> = emptyMap()
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -314,7 +318,8 @@ fun FavoritesScreen(
                     strings = strings,
                     onPlay = { onPlayGame(game) },
                     onFavorite = { onToggleFavorite(game) },
-                    onInfo = { onShowInfo(game) }
+                    onInfo = { onShowInfo(game) },
+                    status = gameStatuses[game.id] ?: GameLibraryStatus.READY
                 )
             }
             items(favoriteOnline, key = { it.id }) { item ->

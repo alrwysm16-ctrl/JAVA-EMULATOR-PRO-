@@ -42,6 +42,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.GameCategory
 import com.example.data.GameEntity
+import com.example.j2me.engine.GameLibraryStatus
 import com.example.j2me.parser.CompatibilityStatus
 import com.example.j2me.parser.JarCompatibilityReport
 import com.example.ui.AppStrings
@@ -268,7 +269,8 @@ fun DetailedGameCard(
     onPlay: () -> Unit,
     onFavorite: () -> Unit,
     onInfo: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    status: GameLibraryStatus = GameLibraryStatus.READY
 ) {
     val catLabel = runCatching { GameCategory.valueOf(game.category).label(strings.isArabic) }.getOrDefault(game.category)
     val desc = if (strings.isArabic) game.descriptionAr else game.descriptionEn
@@ -330,6 +332,16 @@ fun DetailedGameCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val statusColor = when (status) {
+                        GameLibraryStatus.READY -> NeonEmerald
+                        GameLibraryStatus.RUNNING -> CyberCyan
+                        GameLibraryStatus.INSPECTING, GameLibraryStatus.PREPARING -> RetroGold
+                        GameLibraryStatus.INCOMPATIBLE, GameLibraryStatus.FAILED -> CoralAlert
+                    }
+                    AssistBadge(
+                        text = if (strings.isArabic) status.labelAr else status.labelEn,
+                        color = statusColor
+                    )
                     AssistBadge(text = catLabel, color = Color(game.accentColorHex))
                     AssistBadge(text = game.resolutionText, color = CyberCyan)
                     AssistBadge(text = game.midpProfile, color = NeonEmerald)

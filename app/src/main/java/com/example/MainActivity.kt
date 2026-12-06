@@ -54,4 +54,16 @@ class MainActivity : ComponentActivity() {
         )
         return if (handled) true else super.dispatchGenericMotionEvent(ev)
     }
+
+    override fun onPause() {
+        viewModel.onAppBackgrounded()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            viewModel.engine.releaseAllKeys()
+        }
+    }
 }
