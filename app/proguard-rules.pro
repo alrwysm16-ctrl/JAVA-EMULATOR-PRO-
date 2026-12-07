@@ -12,10 +12,16 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep J2ME bytecode VM, MIDP runtime, M3G, MascotCapsule & Engine state
+-keep class com.example.j2me.** { *; }
+-keepclassmembers class com.example.j2me.** { *; }
+
+# Keep Room entities, DAOs, and persisted configuration models
+-keep class com.example.data.** { *; }
+-keepclassmembers class com.example.data.** { *; }
+
+# Keep Gamepad controller manager and JNI/reflective bridges
+-keep class com.example.gamepad.** { *; }
+-dontwarn com.example.j2me.**

@@ -48,7 +48,7 @@ class JarIndexCache(private val filesDir: File) {
                         iconBytes = iconData,
                         fileSizeBytes = jarBytes.size.toLong(),
                         classCount = classes.size,
-                        resourceCount = resources.keys.count { it.startsWith("/") },
+                        resourceCount = resources.size,
                         compatibility = cached.compatibility
                     )
                 }
@@ -71,6 +71,22 @@ class JarIndexCache(private val filesDir: File) {
             DiagnosticsLogger.log("CACHE", "Indexed $safeId (${parsed.classCount} classes, ${parsed.resourceCount} resources)")
         }
         return parsed
+    }
+
+    fun readCachedMetadata(gameId: String, jarSize: Long): CachedJarMetadata? {
+        val safeId = sanitizeId(gameId)
+        val idxFile = File(cacheDir, "$safeId.idx.json")
+        if (!idxFile.exists()) return null
+        val cached = readMetadata(idxFile) ?: return null
+        return if (cached.jarSize == jarSize) cached else null
+    }
+
+    fun saveCachedMetadata(meta: CachedJarMetadata) {
+        val safeId = sanitizeId(meta.gameId)
+        if (safeId.isBlank()) return
+        val idxFile = File(cacheDir, "$safeId.idx.json")
+        writeMetadata(idxFile, meta.copy(gameId = safeId))
+        DiagnosticsLogger.log("CACHE", "Indexed $safeId (${meta.classCount} classes, ${meta.resourceCount} resources)")
     }
 
     fun invalidate(gameId: String) {
@@ -110,7 +126,6 @@ class JarIndexCache(private val filesDir: File) {
                             if (innerJar == null && normalized.endsWith(".jar", ignoreCase = true)) {
                                 innerJar = data
                             }
-                            resources["/$normalized"] = data
                             resources[normalized] = data
                         }
                     }

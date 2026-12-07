@@ -61,7 +61,9 @@ fun DiagnosticsScreen(
 ) {
     val ar = strings.isArabic
     val formatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM) }
-    var expandedCrashId by remember { mutableStateOf<String?>(null) }
+    var expandedCrashId by remember(crashReports.firstOrNull()?.id) {
+        mutableStateOf(crashReports.firstOrNull()?.id)
+    }
     val clipboard = LocalClipboardManager.current
 
     LaunchedEffect(Unit) {
@@ -396,6 +398,23 @@ fun DiagnosticsScreen(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val detail = buildString {
+                                        appendLine("${report.gameTitle} (${report.errorType})")
+                                        appendLine("Stage: ${report.stage}")
+                                        appendLine("Message: ${report.message}")
+                                        appendLine(report.stackTrace)
+                                    }
+                                    clipboard.setText(AnnotatedString(detail))
+                                    onNotify(if (ar) "تم نسخ سجل الخطأ" else "Copied stack trace")
+                                }
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (ar) "نسخ السجل" else "Copy Trace", maxLines = 1)
+                            }
                         }
                     }
                 }

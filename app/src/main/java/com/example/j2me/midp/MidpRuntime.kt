@@ -127,7 +127,8 @@ class MidpRuntime(
     val onNotifyDestroyed: () -> Unit,
     val emulationConfig: EmulationConfig = EmulationConfig(),
     val resolvedPlatformProp: String = "NokiaN95/35.0.002",
-    val sandboxRootDir: File? = null
+    val sandboxRootDir: File? = null,
+    private val resourceByteLoader: ((String) -> ByteArray?)? = null
 ) {
     @Volatile
     var currentDisplayable: VmObject? = null
@@ -183,12 +184,17 @@ class MidpRuntime(
         resources[rawPath]?.let { return it }
         resources[clean]?.let { return it }
         resources["/$clean"]?.let { return it }
+        resourceByteLoader?.let { loader ->
+            loader(clean)?.let { return it }
+            loader(rawPath)?.let { return it }
+        }
         if (!rawPath.startsWith("/") && !callerClassName.isNullOrBlank()) {
             val pkg = callerClassName.substringBeforeLast('/', "").trim('/')
             if (pkg.isNotEmpty()) {
                 val rel = "$pkg/$clean"
                 resources[rel]?.let { return it }
                 resources["/$rel"]?.let { return it }
+                resourceByteLoader?.invoke(rel)?.let { return it }
             }
         }
         return resources.entries.firstOrNull {
@@ -392,6 +398,12 @@ class MidpRuntime(
         if (midpGraphics.hasDrawnAnyContent || !isCanvas) {
             hasDrawnContent = true
             emitFrame(offscreenBitmap)
+        } else {
+            val gameCanvasGfx = disp.nativeObj as? MidpGraphics
+            if (gameCanvasGfx != null && gameCanvasGfx.hasDrawnAnyContent && !gameCanvasGfx.bitmap.isRecycled) {
+                hasDrawnContent = true
+                emitFrame(gameCanvasGfx.bitmap)
+            }
         }
     }
 
@@ -597,12 +609,42 @@ class MidpRuntime(
         else -> 0
     }
 
+    private val pausedMediaPlayers = mutableSetOf<MediaPlayer>()
+
+    fun pauseMediaPlayers() {
+        synchronized(activeMediaPlayers) {
+            activeMediaPlayers.forEach { mp ->
+                runCatching {
+                    if (mp.isPlaying) {
+                        mp.pause()
+                        pausedMediaPlayers.add(mp)
+                    }
+                }
+            }
+        }
+    }
+
+    fun resumeMediaPlayers() {
+        if (!audioPlayer.soundEnabled && !audioPlayer.musicEnabled) return
+        synchronized(activeMediaPlayers) {
+            pausedMediaPlayers.forEach { mp ->
+                runCatching {
+                    if (mp in activeMediaPlayers && !mp.isPlaying) {
+                        mp.start()
+                    }
+                }
+            }
+            pausedMediaPlayers.clear()
+        }
+    }
+
     fun release() {
         isReleased = true
         timers.indices.forEach { timers[it] = false }
         synchronized(activeHeldKeyCodes) { activeHeldKeyCodes.clear() }
         keyStatesBitmask = 0
         synchronized(activeMediaPlayers) {
+            pausedMediaPlayers.clear()
             activeMediaPlayers.forEach { mp ->
                 runCatching {
                     if (mp.isPlaying) mp.stop()
@@ -1186,19 +1228,26 @@ class MidpRuntime(
             val obj = receiver as? VmObject
             return when (name) {
                 "<init>" -> {
-                    if (args.isNotEmpty() && args[0] is VmObject) obj?.fields?.set("target", args[0])
+                    val first = args.getOrNull(0)
+                    if (first is VmObject && first.className != "java/lang/String") {
+                        obj?.fields?.set("target", first)
+                    }
+                    val threadName = args.firstNotNullOfOrNull { asJavaString(it) }
+                    if (!threadName.isNullOrBlank()) {
+                        obj?.fields?.set("name", threadName)
+                    }
                     true to Unit
                 }
                 "start" -> {
                     val target = (obj?.fields?.get("target") as? VmObject) ?: obj
-                    if (target != null) {
-                        obj?.fields?.set("alive", 1)
-                        interpreter.spawnVmThread(target)
+                    if (target != null && obj != null) {
+                        obj.fields["alive"] = 1
+                        interpreter.spawnVmThread(runnableObj = target, threadObj = obj)
                     }
                     true to Unit
                 }
                 "sleep" -> {
-                    val ms = VmArray.toLong(args[0]).coerceAtLeast(0L)
+                    val ms = VmArray.toLong(args.getOrNull(0)).coerceAtLeast(0L)
                     interpreter.cooperativeSleep(ms)
                     true to Unit
                 }
@@ -1206,10 +1255,26 @@ class MidpRuntime(
                     Thread.yield()
                     true to Unit
                 }
-                "currentThread" -> true to VmObject("java/lang/Thread")
+                "currentThread" -> true to interpreter.currentVmThread()
+                "join" -> {
+                    if (obj != null) {
+                        val maxWait = args.firstOrNull()?.let { VmArray.toLong(it) } ?: Long.MAX_VALUE
+                        val start = System.currentTimeMillis()
+                        while ((obj.fields["alive"] as? Int ?: 0) == 1 && !interpreter.isStopped) {
+                            if (maxWait != Long.MAX_VALUE && System.currentTimeMillis() - start >= maxWait) break
+                            interpreter.cooperativeSleep(15L)
+                        }
+                    }
+                    true to Unit
+                }
+                "setName" -> {
+                    asJavaString(args.getOrNull(0))?.let { obj?.fields?.set("name", it) }
+                    true to Unit
+                }
+                "getName" -> true to (obj?.fields?.get("name") as? String ?: "Thread")
                 "setPriority", "interrupt" -> true to Unit
                 "getPriority" -> true to 5
-                "isAlive" -> true to (obj?.fields?.get("alive") as? Int ?: 1)
+                "isAlive" -> true to (obj?.fields?.get("alive") as? Int ?: 0)
                 else -> false to null
             }
         }
@@ -1757,6 +1822,7 @@ class MidpRuntime(
                 "<init>" -> {
                     if (owner == "javax/microedition/lcdui/game/GameCanvas" && obj != null) {
                         val bmp = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(0xFFFFFFFF.toInt())
                         obj.nativeObj = MidpGraphics(bmp)
                     }
                     true to Unit

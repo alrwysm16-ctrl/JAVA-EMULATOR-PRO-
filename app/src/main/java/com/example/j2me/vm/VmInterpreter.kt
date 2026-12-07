@@ -33,7 +33,8 @@ class VmInterpreter(
     @Suppress("UNUSED_PARAMETER") private val vmScope: CoroutineScope,
     private val fpsLimit: Int = 60,
     private val onFatalError: (String) -> Unit = {},
-    initialSpeedMultiplier: Float = 1.0f
+    initialSpeedMultiplier: Float = 1.0f,
+    private val classByteLoader: ((String) -> ByteArray?)? = null
 ) {
     val loadedClasses = ConcurrentHashMap<String, ClassFile>()
     lateinit var runtime: MidpRuntime
@@ -49,8 +50,19 @@ class VmInterpreter(
     private val repaintRequested = AtomicBoolean(false)
     private val repaintWakeLock = Object()
 
+    private val workerSeq = AtomicInteger(0)
     private val threadPool: ExecutorService = Executors.newCachedThreadPool { r ->
-        Thread(r, "J2ME-VM-Worker").apply { isDaemon = true }
+        Thread(r, "J2ME-VM-Worker-${workerSeq.incrementAndGet()}").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, t ->
+                if (t !is VmStoppedException && t !is InterruptedException) {
+                    val msg = t.message ?: t::class.java.simpleName
+                    captureCallStackSnapshot(lastExecutedClassMethod)
+                    DiagnosticsLogger.log("VM", "Uncaught worker crash: $msg", DiagnosticLogLevel.ERROR)
+                    runCatching { onFatalError(msg) }
+                }
+            }
+        }
     }
     private val threadCount = AtomicInteger(0)
     private val maxThreads = 32
@@ -64,11 +76,20 @@ class VmInterpreter(
     }
     private val methodDispatchCache = ConcurrentHashMap<String, DispatchTarget>()
 
+    private val currentVmThreadObj = ThreadLocal<VmObject?>()
     private val callDepth = ThreadLocal.withInitial { 0 }
     private val vmCallStack = ThreadLocal.withInitial { java.util.ArrayDeque<String>(24) }
     @Volatile private var lastExecutedClassMethod: String = ""
     @Volatile private var lastTraceback: String = ""
     private val maxCallDepth = 450
+
+    fun currentVmThread(): VmObject {
+        val cur = currentVmThreadObj.get()
+        if (cur != null) return cur
+        return VmObject("java/lang/Thread", hashMapOf("alive" to 1, "name" to Thread.currentThread().name)).also {
+            currentVmThreadObj.set(it)
+        }
+    }
 
     var midletInstance: VmObject? = null
 
@@ -214,10 +235,12 @@ class VmInterpreter(
         }
     }
 
-    fun spawnVmThread(runnableObj: VmObject) {
+    fun spawnVmThread(runnableObj: VmObject, threadObj: VmObject = runnableObj) {
         if (isStopped || threadCount.get() >= maxThreads) return
         threadCount.incrementAndGet()
         threadPool.execute {
+            currentVmThreadObj.set(threadObj)
+            threadObj.fields["alive"] = 1
             try {
                 invokeVirtualIfPresent(runnableObj, "run", "()V", emptyList())
             } catch (_: VmStoppedException) {
@@ -226,6 +249,12 @@ class VmInterpreter(
                 val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
                 reportVmException(t, isCriticalLoop = !hasDrawn)
             } finally {
+                threadObj.fields["alive"] = 0
+                @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                synchronized(threadObj) {
+                    (threadObj as Object).notifyAll()
+                }
+                currentVmThreadObj.remove()
                 threadCount.decrementAndGet()
             }
         }
@@ -288,7 +317,7 @@ class VmInterpreter(
             ensureClinit(existing)
             return existing
         }
-        val bytes = classBytesMap[internalName] ?: return null
+        val bytes = classBytesMap[internalName] ?: classByteLoader?.invoke(internalName) ?: return null
         val parsed = ClassFile.parse(bytes)
         val cf = loadedClasses.putIfAbsent(internalName, parsed) ?: parsed
         ensureClinit(cf)

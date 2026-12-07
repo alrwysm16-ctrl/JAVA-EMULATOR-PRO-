@@ -101,7 +101,7 @@ data class AppStrings(
                 poweredBy = "JAVA EMULATOR PRO • Powered by APK PLUS",
                 privacyPolicy = "سياسة الخصوصية",
                 termsOfUse = "شروط الاستخدام",
-                diagnostics = "تشخيص المحاكي",
+                diagnostics = "سجل المحاكي (Logs)",
                 reimportJar = "إعادة استيراد JAR"
             )
         } else {
@@ -152,7 +152,7 @@ data class AppStrings(
                 poweredBy = "JAVA EMULATOR PRO • Powered by APK PLUS",
                 privacyPolicy = "Privacy Policy",
                 termsOfUse = "Terms of Use",
-                diagnostics = "Emulator Diagnostics",
+                diagnostics = "Emulator Logs & Diagnostics",
                 reimportJar = "Re-import JAR"
             )
         }

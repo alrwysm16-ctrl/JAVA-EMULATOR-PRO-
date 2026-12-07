@@ -102,7 +102,7 @@ object JarPackageParser {
         return result
     }
 
-    private fun decodeManifestBytes(data: ByteArray): String {
+    internal fun decodeManifestBytes(data: ByteArray): String {
         val cleanBytes = if (data.size >= 3 &&
             data[0] == 0xEF.toByte() &&
             data[1] == 0xBB.toByte() &&
@@ -120,7 +120,7 @@ object JarPackageParser {
         }
     }
 
-    private fun findAttrIgnoreCase(attrs: Map<String, String>, key: String): String? {
+    internal fun findAttrIgnoreCase(attrs: Map<String, String>, key: String): String? {
         attrs[key]?.let { return it }
         return attrs.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
     }
@@ -192,7 +192,6 @@ object JarPackageParser {
                             } else if (innerJadAttrs.isEmpty() && normalized.endsWith(".jad", ignoreCase = true)) {
                                 innerJadAttrs = parseJadText(decodeManifestBytes(data))
                             }
-                            resources["/$normalized"] = data
                             resources[normalized] = data
                         }
                     }
@@ -285,7 +284,7 @@ object JarPackageParser {
             iconBytes = iconData,
             fileSizeBytes = jarBytes.size.toLong(),
             classCount = classes.size,
-            resourceCount = resources.keys.count { it.startsWith("/") },
+            resourceCount = resources.size,
             compatibility = compat
         )
     }
@@ -343,6 +342,27 @@ object JarPackageParser {
         midpProfile: String = "MIDP-2.0",
         cldcConfig: String = "CLDC-1.1"
     ): JarCompatibilityReport {
+        val allRefs = linkedSetOf<String>()
+        for ((_, bytes) in classes) {
+            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
+            allRefs.addAll(cf.referencedClasses)
+        }
+        return analyzeCompatibilityFromRefs(
+            refs = allRefs,
+            mainClassExists = mainClass != null && classes.containsKey(mainClass),
+            mainClass = mainClass,
+            midpProfile = midpProfile,
+            cldcConfig = cldcConfig
+        )
+    }
+
+    internal fun analyzeCompatibilityFromRefs(
+        refs: Set<String>,
+        mainClassExists: Boolean,
+        mainClass: String?,
+        midpProfile: String = "MIDP-2.0",
+        cldcConfig: String = "CLDC-1.1"
+    ): JarCompatibilityReport {
         val detected = linkedSetOf<String>()
         val warnings = linkedSetOf<String>()
         var usesM3g = false
@@ -352,73 +372,70 @@ object JarPackageParser {
         var usesRms = false
         var usesNetworking = false
 
-        if (mainClass == null || !classes.containsKey(mainClass)) {
+        if (!mainClassExists) {
             warnings.add("MIDlet main class fallback (${mainClass ?: "auto-scan"})")
         }
 
-        for ((_, bytes) in classes) {
-            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
-            for (ref in cf.referencedClasses) {
-                when {
-                    ref.startsWith("javax/microedition/m3g/") -> {
-                        detected.add("JSR-184 Mobile 3D Graphics (M3G)")
-                        usesM3g = true
-                    }
-                    ref.startsWith("com/mascotcapsule/") -> {
-                        detected.add("Mascot Capsule 3D v3 (com.mascotcapsule)")
-                        usesMascot = true
-                    }
-                    ref.startsWith("javax/microedition/lcdui/game/") -> {
-                        detected.add("MIDP 2.0 Game API")
-                        usesGameCanvas = true
-                    }
-                    ref.startsWith("javax/microedition/lcdui/") -> {
-                        detected.add("MIDP LCDUI")
-                    }
-                    ref.startsWith("javax/microedition/rms/") -> {
-                        detected.add("RMS Storage")
-                        usesRms = true
-                    }
-                    ref.startsWith("javax/microedition/media/") -> {
-                        detected.add("MMAPI Media")
-                        usesAudio = true
-                    }
-                    ref.startsWith("com/nokia/mid/sound/") -> {
-                        detected.add("Nokia Sound API")
-                        usesAudio = true
-                    }
-                    ref.startsWith("com/nokia/mid/") -> {
-                        detected.add("Nokia UI API")
-                    }
-                    ref.startsWith("com/samsung/util/") -> {
-                        detected.add("Samsung Utility API")
-                        usesAudio = true
-                    }
-                    ref.startsWith("com/siemens/mp/") -> {
-                        detected.add("Siemens Game/UI API")
-                    }
-                    ref.startsWith("com/motorola/") -> {
-                        detected.add("Motorola Extension API")
-                    }
-                    ref.startsWith("com/sonyericsson/") -> {
-                        detected.add("Sony Ericsson API")
-                    }
-                    ref.startsWith("javax/microedition/io/") -> {
-                        detected.add("GCF Networking (HTTP/Stub)")
-                        usesNetworking = true
-                    }
-                    ref.startsWith("javax/bluetooth/") -> {
-                        warnings.add("JSR-82 Bluetooth API (stub fallback)")
-                    }
-                    ref.startsWith("javax/microedition/location/") -> {
-                        warnings.add("JSR-179 Location API (stub fallback)")
-                    }
-                    ref.startsWith("javax/microedition/pim/") -> {
-                        warnings.add("JSR-75 PIM/Contacts API (stub fallback)")
-                    }
-                    ref.startsWith("javax/microedition/m2g/") -> {
-                        warnings.add("JSR-226 SVG 2D Vector Graphics (stub fallback)")
-                    }
+        for (ref in refs) {
+            when {
+                ref.startsWith("javax/microedition/m3g/") -> {
+                    detected.add("JSR-184 Mobile 3D Graphics (M3G)")
+                    usesM3g = true
+                }
+                ref.startsWith("com/mascotcapsule/") -> {
+                    detected.add("Mascot Capsule 3D v3 (com.mascotcapsule)")
+                    usesMascot = true
+                }
+                ref.startsWith("javax/microedition/lcdui/game/") -> {
+                    detected.add("MIDP 2.0 Game API")
+                    usesGameCanvas = true
+                }
+                ref.startsWith("javax/microedition/lcdui/") -> {
+                    detected.add("MIDP LCDUI")
+                }
+                ref.startsWith("javax/microedition/rms/") -> {
+                    detected.add("RMS Storage")
+                    usesRms = true
+                }
+                ref.startsWith("javax/microedition/media/") -> {
+                    detected.add("MMAPI Media")
+                    usesAudio = true
+                }
+                ref.startsWith("com/nokia/mid/sound/") -> {
+                    detected.add("Nokia Sound API")
+                    usesAudio = true
+                }
+                ref.startsWith("com/nokia/mid/") -> {
+                    detected.add("Nokia UI API")
+                }
+                ref.startsWith("com/samsung/util/") -> {
+                    detected.add("Samsung Utility API")
+                    usesAudio = true
+                }
+                ref.startsWith("com/siemens/mp/") -> {
+                    detected.add("Siemens Game/UI API")
+                }
+                ref.startsWith("com/motorola/") -> {
+                    detected.add("Motorola Extension API")
+                }
+                ref.startsWith("com/sonyericsson/") -> {
+                    detected.add("Sony Ericsson API")
+                }
+                ref.startsWith("javax/microedition/io/") -> {
+                    detected.add("GCF Networking (HTTP/Stub)")
+                    usesNetworking = true
+                }
+                ref.startsWith("javax/bluetooth/") -> {
+                    warnings.add("JSR-82 Bluetooth API (stub fallback)")
+                }
+                ref.startsWith("javax/microedition/location/") -> {
+                    warnings.add("JSR-179 Location API (stub fallback)")
+                }
+                ref.startsWith("javax/microedition/pim/") -> {
+                    warnings.add("JSR-75 PIM/Contacts API (stub fallback)")
+                }
+                ref.startsWith("javax/microedition/m2g/") -> {
+                    warnings.add("JSR-226 SVG 2D Vector Graphics (stub fallback)")
                 }
             }
         }
@@ -519,7 +536,7 @@ object JarPackageParser {
         return out.toByteArray()
     }
 
-    private fun detectScreenResolution(attrs: Map<String, String>): Pair<Int, Int> {
+    internal fun detectScreenResolution(attrs: Map<String, String>): Pair<Int, Int> {
         val candidates = listOf(
             attrs["MIDlet-Screen-Size"],
             attrs["Nokia-MIDlet-Original-Display-Size"],

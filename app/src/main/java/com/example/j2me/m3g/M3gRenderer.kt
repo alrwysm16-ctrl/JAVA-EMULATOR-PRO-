@@ -126,7 +126,11 @@ class M3gGraphics3D {
     fun releaseTarget() {
         val tg = targetGraphics
         val ti = targetImage2D
-        val framePixels = glBackend.finishFramePixels(viewportW, viewportH)
+        val framePixels = glBackend.finishFramePixels(
+            w = viewportW,
+            h = viewportH,
+            forceOpaqueAlpha = (tg != null)
+        )
         if (framePixels != null) {
             if (tg != null) {
                 val bw = tg.bitmap.width
@@ -349,6 +353,44 @@ data class RenderItem(
  */
 private class M3gEglRenderer {
 
+    private sealed interface FrameCmd {
+        data class Clear(val bg: M3gBackground?, val depthEnabled: Boolean) : FrameCmd
+        data class Draw(
+            val item: RenderItem,
+            val viewMatrix: M3gTransform,
+            val projMatrix: M3gTransform,
+            val lights: List<Pair<M3gLight, M3gTransform>>,
+            val depthBufferEnabled: Boolean
+        ) : FrameCmd
+    }
+
+    private class ShaderLocations(prog: Int) {
+        val uMvpMatrix = GLES20.glGetUniformLocation(prog, "uMvpMatrix")
+        val uMvMatrix = GLES20.glGetUniformLocation(prog, "uMvMatrix")
+        val uTexMatrix = GLES20.glGetUniformLocation(prog, "uTexMatrix")
+        val uTexture = GLES20.glGetUniformLocation(prog, "uTexture")
+        val uHasTex = GLES20.glGetUniformLocation(prog, "uHasTex")
+        val uTexMode = GLES20.glGetUniformLocation(prog, "uTexMode")
+        val uUseLighting = GLES20.glGetUniformLocation(prog, "uUseLighting")
+        val uVertexColorTrack = GLES20.glGetUniformLocation(prog, "uVertexColorTrack")
+        val uMatAmbient = GLES20.glGetUniformLocation(prog, "uMatAmbient")
+        val uMatDiffuse = GLES20.glGetUniformLocation(prog, "uMatDiffuse")
+        val uMatEmissive = GLES20.glGetUniformLocation(prog, "uMatEmissive")
+        val uLightAmbient = GLES20.glGetUniformLocation(prog, "uLightAmbient")
+        val uLightDir = GLES20.glGetUniformLocation(prog, "uLightDir")
+        val uLightColor = GLES20.glGetUniformLocation(prog, "uLightColor")
+        val uAlphaFactor = GLES20.glGetUniformLocation(prog, "uAlphaFactor")
+        val uAlphaThreshold = GLES20.glGetUniformLocation(prog, "uAlphaThreshold")
+        val uFogMode = GLES20.glGetUniformLocation(prog, "uFogMode")
+        val uFogColor = GLES20.glGetUniformLocation(prog, "uFogColor")
+        val uFogParams = GLES20.glGetUniformLocation(prog, "uFogParams")
+
+        val aPosition = GLES20.glGetAttribLocation(prog, "aPosition")
+        val aNormal = GLES20.glGetAttribLocation(prog, "aNormal")
+        val aColor = GLES20.glGetAttribLocation(prog, "aColor")
+        val aTexCoord = GLES20.glGetAttribLocation(prog, "aTexCoord")
+    }
+
     private val glExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "M3G-OpenGL-Thread").apply { isDaemon = true }
     }
@@ -361,13 +403,14 @@ private class M3gEglRenderer {
     private var eglUnavailable: Boolean = false
 
     private var programId: Int = 0
-    private val texCache = WeakHashMap<M3gImage2D, Pair<Int, Int>>() // image -> (glTexId, version)
+    private var locs: ShaderLocations? = null
+    private var backdropTexId: Int = 0
+    private val texCache = WeakHashMap<M3gImage2D, Pair<Int, Int>>()
 
     private var readbackPixels: IntArray = IntArray(0)
     private var readbackByteBuf: ByteBuffer? = null
     private var readbackRowTmp: ByteArray = ByteArray(0)
 
-    // Persistent direct scratch buffers (resized only on growth -> zero per-frame native heap churn)
     private var scratchPosBuf: FloatBuffer? = null
     private var scratchNormBuf: FloatBuffer? = null
     private var scratchColBuf: FloatBuffer? = null
@@ -376,28 +419,31 @@ private class M3gEglRenderer {
     private var scratchQuadPosBuf: FloatBuffer? = null
     private var scratchQuadTcBuf: FloatBuffer? = null
 
+    private val mvScratch = M3gTransform()
+    private val mvpScratch = M3gTransform()
+    private val texScratch = M3gTransform()
+    private val lvScratch = M3gTransform()
+    private val colMajorScratch = FloatArray(16)
+    private val identFloat16 = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
+    private val lightTmpVec = FloatArray(4)
+    private val lightOrigVec = FloatArray(4)
+
     private var softwareFallback: M3gSoftwareRasterizer? = null
 
+    private val queuedCommands = ArrayList<FrameCmd>(64)
+    private var frameExistingBitmap: Bitmap? = null
+    private var frameDepthEnabled: Boolean = true
+    private var frameW: Int = 240
+    private var frameH: Int = 320
+
     fun beginFrame(w: Int, h: Int, existingBitmap: Bitmap?, depthEnabled: Boolean) {
+        queuedCommands.clear()
+        frameW = w
+        frameH = h
+        frameDepthEnabled = depthEnabled
+        frameExistingBitmap = existingBitmap
         if (eglUnavailable || glExecutor.isShutdown) {
             ensureSoftware(w, h, existingBitmap, depthEnabled)
-            return
-        }
-        val ok = try {
-            glExecutor.submit(Callable {
-                ensureGlInitialized(w, h)
-            }).get()
-        } catch (t: Throwable) {
-            DiagnosticsLogger.log("M3G", "EGL init failed, falling back to software rasterizer: ${t.message}", DiagnosticLogLevel.WARN)
-            false
-        }
-        if (!ok) {
-            eglUnavailable = true
-            DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "Software Z-Buffer Rasterizer") }
-            ensureSoftware(w, h, existingBitmap, depthEnabled)
-        } else {
-            DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "OpenGL ES 2.0 (EGL Pbuffer)") }
-            ensureReadbackBuffers(w, h)
         }
     }
 
@@ -412,37 +458,7 @@ private class M3gEglRenderer {
             softwareFallback?.clear(bg, depthEnabled)
             return
         }
-        try {
-            glExecutor.submit {
-                val clearColor = bg?.colorClearEnable ?: true
-                val clearDepth = (bg?.depthClearEnable ?: true) && depthEnabled
-                var mask = 0
-                if (clearColor) {
-                    val argb = bg?.color ?: 0x00000000
-                    val a = ((argb ushr 24) and 0xFF) / 255f
-                    val r = ((argb ushr 16) and 0xFF) / 255f
-                    val g = ((argb ushr 8) and 0xFF) / 255f
-                    val b = (argb and 0xFF) / 255f
-                    GLES20.glClearColor(r, g, b, a)
-                    mask = mask or GLES20.GL_COLOR_BUFFER_BIT
-                }
-                if (clearDepth) {
-                    GLES20.glDepthMask(true)
-                    GLES20.glClearDepthf(1f)
-                    mask = mask or GLES20.GL_DEPTH_BUFFER_BIT
-                }
-                if (mask != 0) GLES20.glClear(mask)
-                val bgImg = bg?.image
-                if (bgImg != null && clearColor) {
-                    drawBackgroundQuadGl(bgImg, w, h)
-                }
-            }.get()
-        } catch (t: Throwable) {
-            DiagnosticsLogger.log("M3G", "EGL clear fallback: ${t.message}", DiagnosticLogLevel.WARN)
-            eglUnavailable = true
-            ensureSoftware(w, h, null, depthEnabled)
-            softwareFallback?.clear(bg, depthEnabled)
-        }
+        queuedCommands.add(FrameCmd.Clear(bg, depthEnabled))
     }
 
     fun drawMeshSubmesh(
@@ -458,36 +474,73 @@ private class M3gEglRenderer {
             softwareFallback?.drawMeshSubmesh(item, viewMatrix, projMatrix, lights, depthBufferEnabled)
             return
         }
-        try {
-            glExecutor.submit {
-                renderSubmeshGl(item, viewMatrix, projMatrix, lights, depthBufferEnabled, viewportW, viewportH)
-            }.get()
-        } catch (t: Throwable) {
-            DiagnosticsLogger.log("M3G", "EGL submesh fallback: ${t.message}", DiagnosticLogLevel.WARN)
-            eglUnavailable = true
-            ensureSoftware(viewportW, viewportH, null, depthBufferEnabled)
-            softwareFallback?.drawMeshSubmesh(item, viewMatrix, projMatrix, lights, depthBufferEnabled)
+        // Snapshot transforms because callers may mutate or pool view/proj/light matrices across calls
+        val viewCopy = M3gTransform().apply { set(viewMatrix) }
+        val projCopy = M3gTransform().apply { set(projMatrix) }
+        val lightsCopy = if (lights.isEmpty()) emptyList() else lights.map { (l, t) ->
+            l to M3gTransform().apply { set(t) }
         }
+        queuedCommands.add(FrameCmd.Draw(item, viewCopy, projCopy, lightsCopy, depthBufferEnabled))
     }
 
-    fun finishFramePixels(w: Int, h: Int): IntArray? {
+    fun finishFramePixels(w: Int, h: Int, forceOpaqueAlpha: Boolean): IntArray? {
         if (eglUnavailable || glExecutor.isShutdown) {
-            return softwareFallback?.finishPixels()
+            val out = softwareFallback?.finishPixels()
+            queuedCommands.clear()
+            frameExistingBitmap = null
+            return out
         }
-        return try {
+        val cmds = queuedCommands.toList()
+        val existingBmp = frameExistingBitmap
+        val depthOn = frameDepthEnabled
+        queuedCommands.clear()
+        frameExistingBitmap = null
+
+        val glPixels: IntArray? = try {
             glExecutor.submit(Callable {
+                if (!ensureGlInitialized(w, h)) return@Callable null
                 ensureReadbackBuffers(w, h)
+
+                val startsWithOpaqueColorClear = (cmds.firstOrNull() as? FrameCmd.Clear)?.let {
+                    it.bg == null || (it.bg.colorClearEnable && ((it.bg.color ushr 24) and 0xFF) > 0)
+                } ?: false
+
+                // Preserve pre-drawn 2D MIDlet background unless the first clear wipes color completely
+                if (!startsWithOpaqueColorClear && existingBmp != null && !existingBmp.isRecycled) {
+                    drawExistingBitmapBackdropGl(existingBmp)
+                } else {
+                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    GLES20.glDepthMask(true)
+                    GLES20.glClearDepthf(1f)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+                }
+
+                for (cmd in cmds) {
+                    when (cmd) {
+                        is FrameCmd.Clear -> executeClearGl(cmd.bg, w, h, cmd.depthEnabled)
+                        is FrameCmd.Draw -> renderSubmeshGl(
+                            item = cmd.item,
+                            viewMatrix = cmd.viewMatrix,
+                            projMatrix = cmd.projMatrix,
+                            lights = cmd.lights,
+                            depthBufferEnabled = cmd.depthBufferEnabled,
+                            viewportW = w,
+                            viewportH = h
+                        )
+                    }
+                }
+
                 val buf = readbackByteBuf ?: return@Callable null
                 buf.rewind()
                 GLES20.glFinish()
                 GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-                buf.rewind()
                 val px = readbackPixels
                 val rowStride = w * 4
                 if (readbackRowTmp.size < rowStride) {
                     readbackRowTmp = ByteArray(rowStride)
                 }
                 val rowTmp = readbackRowTmp
+                val alphaMask = if (forceOpaqueAlpha) 0xFF else 0
                 for (y in 0 until h) {
                     buf.position((h - 1 - y) * rowStride)
                     buf.get(rowTmp, 0, rowStride)
@@ -497,16 +550,62 @@ private class M3gEglRenderer {
                         val r = rowTmp[o].toInt() and 0xFF
                         val g = rowTmp[o + 1].toInt() and 0xFF
                         val b = rowTmp[o + 2].toInt() and 0xFF
-                        val a = rowTmp[o + 3].toInt() and 0xFF
+                        val a = if (forceOpaqueAlpha) alphaMask else (rowTmp[o + 3].toInt() and 0xFF)
                         px[outRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
                     }
                 }
                 px
             }).get()
         } catch (t: Throwable) {
-            DiagnosticsLogger.log("M3G", "EGL readPixels fallback: ${t.message}", DiagnosticLogLevel.WARN)
-            eglUnavailable = true
-            softwareFallback?.finishPixels()
+            DiagnosticsLogger.log("M3G", "EGL frame execution fallback: ${t.message}", DiagnosticLogLevel.WARN)
+            null
+        }
+
+        if (glPixels != null) {
+            DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "OpenGL ES 2.0 (EGL Pbuffer)") }
+            return glPixels
+        }
+
+        // Seamless automatic fallback to Z-buffered software rasterizer
+        eglUnavailable = true
+        DiagnosticsLogger.updateSnapshot { it.copy(graphicsBackend = "Software Z-Buffer Rasterizer") }
+        ensureSoftware(w, h, existingBmp, depthOn)
+        val sw = softwareFallback ?: return null
+        for (cmd in cmds) {
+            when (cmd) {
+                is FrameCmd.Clear -> sw.clear(cmd.bg, cmd.depthEnabled)
+                is FrameCmd.Draw -> sw.drawMeshSubmesh(
+                    cmd.item, cmd.viewMatrix, cmd.projMatrix, cmd.lights, cmd.depthBufferEnabled
+                )
+            }
+        }
+        return sw.finishPixels()
+    }
+
+    private fun executeClearGl(bg: M3gBackground?, w: Int, h: Int, depthEnabled: Boolean) {
+        val clearColor = bg?.colorClearEnable ?: true
+        val clearDepth = (bg?.depthClearEnable ?: true) && depthEnabled
+        var mask = 0
+        if (clearColor) {
+            val argb = bg?.color ?: 0x00000000
+            // J2ME Background.setColor frequently passes 24-bit 0x00RRGGBB where alpha byte is 0
+            val rawA = (argb ushr 24) and 0xFF
+            val a = if (rawA == 0) 1f else rawA / 255f
+            val r = ((argb ushr 16) and 0xFF) / 255f
+            val g = ((argb ushr 8) and 0xFF) / 255f
+            val b = (argb and 0xFF) / 255f
+            GLES20.glClearColor(r, g, b, a)
+            mask = mask or GLES20.GL_COLOR_BUFFER_BIT
+        }
+        if (clearDepth) {
+            GLES20.glDepthMask(true)
+            GLES20.glClearDepthf(1f)
+            mask = mask or GLES20.GL_DEPTH_BUFFER_BIT
+        }
+        if (mask != 0) GLES20.glClear(mask)
+        val bgImg = bg?.image
+        if (bgImg != null && clearColor) {
+            drawBackgroundQuadGl(bgImg)
         }
     }
 
@@ -526,8 +625,11 @@ private class M3gEglRenderer {
                 val vers = IntArray(2)
                 if (!EGL14.eglInitialize(eglDisplay, vers, 0, vers, 1)) return false
             }
-            if (eglContext == null || eglContext === EGL14.EGL_NO_CONTEXT || surfaceW != w || surfaceH != h) {
+            if (eglContext == null || eglContext === EGL14.EGL_NO_CONTEXT || surfaceW != w || surfaceH != h ||
+                eglSurface == null || eglSurface === EGL14.EGL_NO_SURFACE
+            ) {
                 if (eglSurface != null && eglSurface !== EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     EGL14.eglDestroySurface(eglDisplay, eglSurface)
                     eglSurface = EGL14.EGL_NO_SURFACE
                 }
@@ -562,14 +664,20 @@ private class M3gEglRenderer {
                 if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
                 surfaceW = w
                 surfaceH = h
-                GLES20.glViewport(0, 0, w, h)
                 val glVer = GLES20.glGetString(GLES20.GL_VERSION)
                 if (glVer.isNullOrBlank()) return false
                 if (programId == 0) {
                     programId = buildM3gShaderProgram()
+                    if (programId != 0) locs = ShaderLocations(programId)
                 }
-                if (programId == 0) return false
+                if (programId == 0 || locs == null) return false
+            } else {
+                // Ensure EGL context stays current on this dedicated thread
+                if (EGL14.eglGetCurrentContext() !== eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) !== eglSurface) {
+                    if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
+                }
             }
+            GLES20.glViewport(0, 0, w, h)
             true
         }.getOrDefault(false)
     }
@@ -583,6 +691,7 @@ private class M3gEglRenderer {
         viewportW: Int,
         viewportH: Int
     ) {
+        val loc = locs ?: return
         if (programId == 0) return
         val vb = item.vb
         val posArr = vb.positions ?: return
@@ -592,21 +701,13 @@ private class M3gEglRenderer {
         GLES20.glUseProgram(programId)
         GLES20.glViewport(0, 0, viewportW, viewportH)
 
-        // Matrices: MV = View * Model, MVP = Proj * MV
-        val mv = M3gTransform().apply {
-            set(viewMatrix)
-            postMultiply(item.modelMatrix)
-        }
-        val mvp = M3gTransform().apply {
-            set(projMatrix)
-            postMultiply(mv)
-        }
-        val uMvp = GLES20.glGetUniformLocation(programId, "uMvpMatrix")
-        val uMv = GLES20.glGetUniformLocation(programId, "uMvMatrix")
-        GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp.toColumnMajor(), 0)
-        GLES20.glUniformMatrix4fv(uMv, 1, false, mv.toColumnMajor(), 0)
+        mvScratch.set(viewMatrix)
+        mvScratch.postMultiply(item.modelMatrix)
+        mvpScratch.set(projMatrix)
+        mvpScratch.postMultiply(mvScratch)
+        GLES20.glUniformMatrix4fv(loc.uMvpMatrix, 1, false, mvpScratch.toColumnMajor(colMajorScratch), 0)
+        GLES20.glUniformMatrix4fv(loc.uMvMatrix, 1, false, mvScratch.toColumnMajor(colMajorScratch), 0)
 
-        // PolygonMode
         val pm = item.appearance?.polygonMode
         val cullMode = pm?.culling ?: M3gConstants.CULL_BACK
         if (cullMode == M3gConstants.CULL_NONE) {
@@ -617,7 +718,6 @@ private class M3gEglRenderer {
             GLES20.glCullFace(if (cullMode == M3gConstants.CULL_FRONT) GLES20.GL_FRONT else GLES20.GL_BACK)
         }
 
-        // CompositingMode
         val cm = item.appearance?.compositingMode
         if (depthBufferEnabled && (cm?.depthTestEnable ?: true)) {
             GLES20.glEnable(GLES20.GL_DEPTH_TEST)
@@ -627,7 +727,8 @@ private class M3gEglRenderer {
         }
         GLES20.glDepthMask(cm?.depthWriteEnable ?: true)
 
-        when (cm?.blending ?: M3gConstants.CM_REPLACE) {
+        val blending = cm?.blending ?: M3gConstants.CM_REPLACE
+        when (blending) {
             M3gConstants.CM_ALPHA -> {
                 GLES20.glEnable(GLES20.GL_BLEND)
                 GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -654,7 +755,6 @@ private class M3gEglRenderer {
             GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
         }
 
-        // Vertex attributes: Position, Normal, Color, TexCoord0 (using persistent scratch buffers)
         val vCount = vb.vertexCount.coerceAtLeast(1)
         val posBuf = obtainPosBuffer(vCount * 3)
         val scale = vb.positionScale
@@ -665,31 +765,32 @@ private class M3gEglRenderer {
             posBuf.put(if (posArr.componentCount >= 3) posArr.getRawFloat(v, 2) * scale + bz else 0f)
         }
         posBuf.flip()
-        val aPos = GLES20.glGetAttribLocation(programId, "aPosition")
-        GLES20.glEnableVertexAttribArray(aPos)
-        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 0, posBuf)
+        GLES20.glEnableVertexAttribArray(loc.aPosition)
+        GLES20.glVertexAttribPointer(loc.aPosition, 3, GLES20.GL_FLOAT, false, 0, posBuf)
 
         val normArr = vb.normals
-        val aNorm = GLES20.glGetAttribLocation(programId, "aNormal")
         if (normArr != null) {
             val normBuf = obtainNormBuffer(vCount * 3)
             for (v in 0 until vCount) {
                 val nx = normArr.getRawFloat(v, 0)
                 val ny = normArr.getRawFloat(v, 1)
                 val nz = if (normArr.componentCount >= 3) normArr.getRawFloat(v, 2) else 0f
-                val l = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
-                normBuf.put(nx / l); normBuf.put(ny / l); normBuf.put(nz / l)
+                val l = sqrt(nx * nx + ny * ny + nz * nz)
+                if (l > 1e-5f) {
+                    normBuf.put(nx / l); normBuf.put(ny / l); normBuf.put(nz / l)
+                } else {
+                    normBuf.put(0f); normBuf.put(0f); normBuf.put(1f)
+                }
             }
             normBuf.flip()
-            GLES20.glEnableVertexAttribArray(aNorm)
-            GLES20.glVertexAttribPointer(aNorm, 3, GLES20.GL_FLOAT, false, 0, normBuf)
+            GLES20.glEnableVertexAttribArray(loc.aNormal)
+            GLES20.glVertexAttribPointer(loc.aNormal, 3, GLES20.GL_FLOAT, false, 0, normBuf)
         } else {
-            GLES20.glDisableVertexAttribArray(aNorm)
-            GLES20.glVertexAttrib3f(aNorm, 0f, 0f, 1f)
+            GLES20.glDisableVertexAttribArray(loc.aNormal)
+            GLES20.glVertexAttrib3f(loc.aNormal, 0f, 0f, 1f)
         }
 
         val colArr = vb.colors
-        val aCol = GLES20.glGetAttribLocation(programId, "aColor")
         if (colArr != null) {
             val cb = obtainColBuffer(vCount * 4)
             for (v in 0 until vCount) {
@@ -699,23 +800,24 @@ private class M3gEglRenderer {
                 cb.put(if (colArr.componentCount >= 4) colArr.getUnsignedByte(v, 3) / 255f else 1f)
             }
             cb.flip()
-            GLES20.glEnableVertexAttribArray(aCol)
-            GLES20.glVertexAttribPointer(aCol, 4, GLES20.GL_FLOAT, false, 0, cb)
+            GLES20.glEnableVertexAttribArray(loc.aColor)
+            GLES20.glVertexAttribPointer(loc.aColor, 4, GLES20.GL_FLOAT, false, 0, cb)
         } else {
-            GLES20.glDisableVertexAttribArray(aCol)
+            GLES20.glDisableVertexAttribArray(loc.aColor)
             val dc = vb.defaultColor
+            val rawA = (dc ushr 24) and 0xFF
+            val a = if (rawA == 0 && blending == M3gConstants.CM_REPLACE && (dc and 0x00FFFFFF) != 0) 1f else rawA / 255f
             GLES20.glVertexAttrib4f(
-                aCol,
+                loc.aColor,
                 ((dc ushr 16) and 0xFF) / 255f,
                 ((dc ushr 8) and 0xFF) / 255f,
                 (dc and 0xFF) / 255f,
-                ((dc ushr 24) and 0xFF) / 255f
+                a
             )
         }
 
         val tex0 = item.appearance?.textures?.getOrNull(0)
         val tcArr = vb.texCoords[0]
-        val aTc = GLES20.glGetAttribLocation(programId, "aTexCoord")
         if (tex0 != null && tcArr != null) {
             val tcb = obtainTcBuffer(vCount * 2)
             val ts = vb.texCoordScales[0]
@@ -726,33 +828,32 @@ private class M3gEglRenderer {
                 tcb.put(tcArr.getRawFloat(v, 1) * ts + tby)
             }
             tcb.flip()
-            GLES20.glEnableVertexAttribArray(aTc)
-            GLES20.glVertexAttribPointer(aTc, 2, GLES20.GL_FLOAT, false, 0, tcb)
+            GLES20.glEnableVertexAttribArray(loc.aTexCoord)
+            GLES20.glVertexAttribPointer(loc.aTexCoord, 2, GLES20.GL_FLOAT, false, 0, tcb)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, getOrUploadTexture(tex0))
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uHasTex"), 1)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uTexMode"), tex0.blending)
-            val texMat = M3gTransform().also { tex0.getCompositeTransform(it) }
-            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(programId, "uTexMatrix"), 1, false, texMat.toColumnMajor(), 0)
+            GLES20.glUniform1i(loc.uTexture, 0)
+            GLES20.glUniform1i(loc.uHasTex, 1)
+            GLES20.glUniform1i(loc.uTexMode, tex0.blending)
+            tex0.getCompositeTransform(texScratch)
+            GLES20.glUniformMatrix4fv(loc.uTexMatrix, 1, false, texScratch.toColumnMajor(colMajorScratch), 0)
         } else {
-            GLES20.glDisableVertexAttribArray(aTc)
-            GLES20.glVertexAttrib2f(aTc, 0f, 0f)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uHasTex"), 0)
+            GLES20.glDisableVertexAttribArray(loc.aTexCoord)
+            GLES20.glVertexAttrib2f(loc.aTexCoord, 0f, 0f)
+            GLES20.glUniform1i(loc.uHasTex, 0)
         }
 
-        // Material & Lighting uniforms
         val mat = item.appearance?.material
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uUseLighting"), if (mat != null) 1 else 0)
+        GLES20.glUniform1i(loc.uUseLighting, if (mat != null) 1 else 0)
         if (mat != null) {
-            setColorUniform3(programId, "uMatAmbient", mat.ambientColor)
-            setColorUniform4(programId, "uMatDiffuse", mat.diffuseColor)
-            setColorUniform3(programId, "uMatEmissive", mat.emissiveColor)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uVertexColorTrack"), if (mat.vertexColorTracking) 1 else 0)
+            setColorUniform3Loc(loc.uMatAmbient, mat.ambientColor)
+            setColorUniform4Loc(loc.uMatDiffuse, mat.diffuseColor)
+            setColorUniform3Loc(loc.uMatEmissive, mat.emissiveColor)
+            GLES20.glUniform1i(loc.uVertexColorTrack, if (mat.vertexColorTracking) 1 else 0)
         }
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(programId, "uAlphaFactor"), item.alphaFactor)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(programId, "uAlphaThreshold"), cm?.alphaThreshold ?: 0f)
+        GLES20.glUniform1f(loc.uAlphaFactor, item.alphaFactor)
+        GLES20.glUniform1f(loc.uAlphaThreshold, cm?.alphaThreshold ?: 0f)
 
-        // First active directional/ambient light -> view space
         var ambR = 0.25f; var ambG = 0.25f; var ambB = 0.25f
         var dirX = 0.3f; var dirY = 0.7f; var dirZ = 0.6f
         var dirR = 0.85f; var dirG = 0.85f; var dirB = 0.85f
@@ -763,35 +864,31 @@ private class M3gEglRenderer {
             if (l.mode == M3gConstants.LIGHT_AMBIENT) {
                 ambR += lr; ambG += lg; ambB += lb
             } else {
-                val lv = M3gTransform().apply { set(viewMatrix); postMultiply(lTransform) }
-                // Direction in M3G is -Z of light node
-                val tmp = FloatArray(4)
-                lv.transformPoint(0f, 0f, -1f, tmp)
-                val ox = FloatArray(4)
-                lv.transformPoint(0f, 0f, 0f, ox)
-                val dx = -(tmp[0] - ox[0])
-                val dy = -(tmp[1] - ox[1])
-                val dz = -(tmp[2] - ox[2])
+                lvScratch.set(viewMatrix)
+                lvScratch.postMultiply(lTransform)
+                lvScratch.transformPoint(0f, 0f, -1f, lightTmpVec)
+                lvScratch.transformPoint(0f, 0f, 0f, lightOrigVec)
+                val dx = -(lightTmpVec[0] - lightOrigVec[0])
+                val dy = -(lightTmpVec[1] - lightOrigVec[1])
+                val dz = -(lightTmpVec[2] - lightOrigVec[2])
                 val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
                 dirX = dx / len; dirY = dy / len; dirZ = dz / len
                 dirR = lr; dirG = lg; dirB = lb
             }
         }
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(programId, "uLightAmbient"), ambR, ambG, ambB)
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(programId, "uLightDir"), dirX, dirY, dirZ)
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(programId, "uLightColor"), dirR, dirG, dirB)
+        GLES20.glUniform3f(loc.uLightAmbient, ambR, ambG, ambB)
+        GLES20.glUniform3f(loc.uLightDir, dirX, dirY, dirZ)
+        GLES20.glUniform3f(loc.uLightColor, dirR, dirG, dirB)
 
-        // Fog
         val fog = item.appearance?.fog
         if (fog != null) {
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uFogMode"), fog.mode)
-            setColorUniform3(programId, "uFogColor", fog.color)
-            GLES20.glUniform3f(GLES20.glGetUniformLocation(programId, "uFogParams"), fog.nearDistance, fog.farDistance, fog.density)
+            GLES20.glUniform1i(loc.uFogMode, fog.mode)
+            setColorUniform3Loc(loc.uFogColor, fog.color)
+            GLES20.glUniform3f(loc.uFogParams, fog.nearDistance, fog.farDistance, fog.density)
         } else {
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uFogMode"), 0)
+            GLES20.glUniform1i(loc.uFogMode, 0)
         }
 
-        // Index buffer -> glDrawElements (reusing persistent direct ShortBuffer)
         val idxBuf = obtainIdxBuffer(triIndices.size)
         for (idx in triIndices) idxBuf.put(idx.toShort())
         idxBuf.flip()
@@ -799,22 +896,80 @@ private class M3gEglRenderer {
         GLES20.glDrawElements(GLES20.GL_TRIANGLES, triIndices.size, GLES20.GL_UNSIGNED_SHORT, idxBuf)
     }
 
-    private fun drawBackgroundQuadGl(bgImg: M3gImage2D, w: Int, h: Int) {
+    private fun drawExistingBitmapBackdropGl(bmp: Bitmap) {
+        val loc = locs ?: return
+        if (programId == 0 || bmp.isRecycled) return
+        if (backdropTexId == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            backdropTexId = ids[0]
+        }
+        if (backdropTexId == 0) return
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, backdropTexId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+
+        GLES20.glUseProgram(programId)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthMask(false)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUniformMatrix4fv(loc.uMvpMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniformMatrix4fv(loc.uMvMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniformMatrix4fv(loc.uTexMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniform1i(loc.uTexture, 0)
+        GLES20.glUniform1i(loc.uUseLighting, 0)
+        GLES20.glUniform1i(loc.uFogMode, 0)
+        GLES20.glUniform1i(loc.uHasTex, 1)
+        GLES20.glUniform1i(loc.uTexMode, M3gConstants.FUNC_REPLACE)
+        GLES20.glUniform1f(loc.uAlphaFactor, 1f)
+        GLES20.glUniform1f(loc.uAlphaThreshold, 0f)
+
+        val quadPos = (scratchQuadPosBuf ?: allocFloatBuffer(12).also { scratchQuadPosBuf = it }).apply {
+            clear()
+            put(floatArrayOf(-1f, -1f, 0.999f, 1f, -1f, 0.999f, -1f, 1f, 0.999f, 1f, 1f, 0.999f))
+            flip()
+        }
+        val quadTc = (scratchQuadTcBuf ?: allocFloatBuffer(8).also { scratchQuadTcBuf = it }).apply {
+            clear()
+            put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
+            flip()
+        }
+        GLES20.glEnableVertexAttribArray(loc.aPosition)
+        GLES20.glVertexAttribPointer(loc.aPosition, 3, GLES20.GL_FLOAT, false, 0, quadPos)
+        GLES20.glDisableVertexAttribArray(loc.aNormal)
+        GLES20.glVertexAttrib3f(loc.aNormal, 0f, 0f, 1f)
+        GLES20.glDisableVertexAttribArray(loc.aColor)
+        GLES20.glVertexAttrib4f(loc.aColor, 1f, 1f, 1f, 1f)
+        GLES20.glEnableVertexAttribArray(loc.aTexCoord)
+        GLES20.glVertexAttribPointer(loc.aTexCoord, 2, GLES20.GL_FLOAT, false, 0, quadTc)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDepthMask(true)
+        GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT)
+    }
+
+    private fun drawBackgroundQuadGl(bgImg: M3gImage2D) {
+        val loc = locs ?: return
         if (programId == 0) return
         GLES20.glUseProgram(programId)
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthMask(false)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
-        val ident = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(programId, "uMvpMatrix"), 1, false, ident, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(programId, "uMvMatrix"), 1, false, ident, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(programId, "uTexMatrix"), 1, false, ident, 0)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uUseLighting"), 0)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uFogMode"), 0)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uHasTex"), 1)
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uTexMode"), M3gConstants.FUNC_REPLACE)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(programId, "uAlphaFactor"), 1f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(programId, "uAlphaThreshold"), 0f)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUniformMatrix4fv(loc.uMvpMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniformMatrix4fv(loc.uMvMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniformMatrix4fv(loc.uTexMatrix, 1, false, identFloat16, 0)
+        GLES20.glUniform1i(loc.uTexture, 0)
+        GLES20.glUniform1i(loc.uUseLighting, 0)
+        GLES20.glUniform1i(loc.uFogMode, 0)
+        GLES20.glUniform1i(loc.uHasTex, 1)
+        GLES20.glUniform1i(loc.uTexMode, M3gConstants.FUNC_REPLACE)
+        GLES20.glUniform1f(loc.uAlphaFactor, 1f)
+        GLES20.glUniform1f(loc.uAlphaThreshold, 0f)
 
         val tex = M3gTexture2D(bgImg)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -830,12 +985,14 @@ private class M3gEglRenderer {
             put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
             flip()
         }
-        val aPos = GLES20.glGetAttribLocation(programId, "aPosition")
-        val aTc = GLES20.glGetAttribLocation(programId, "aTexCoord")
-        GLES20.glEnableVertexAttribArray(aPos)
-        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 0, quadPos)
-        GLES20.glEnableVertexAttribArray(aTc)
-        GLES20.glVertexAttribPointer(aTc, 2, GLES20.GL_FLOAT, false, 0, quadTc)
+        GLES20.glEnableVertexAttribArray(loc.aPosition)
+        GLES20.glVertexAttribPointer(loc.aPosition, 3, GLES20.GL_FLOAT, false, 0, quadPos)
+        GLES20.glDisableVertexAttribArray(loc.aNormal)
+        GLES20.glVertexAttrib3f(loc.aNormal, 0f, 0f, 1f)
+        GLES20.glDisableVertexAttribArray(loc.aColor)
+        GLES20.glVertexAttrib4f(loc.aColor, 1f, 1f, 1f, 1f)
+        GLES20.glEnableVertexAttribArray(loc.aTexCoord)
+        GLES20.glVertexAttribPointer(loc.aTexCoord, 2, GLES20.GL_FLOAT, false, 0, quadTc)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDepthMask(true)
     }
@@ -876,22 +1033,23 @@ private class M3gEglRenderer {
         return texId
     }
 
-    private fun setColorUniform3(prog: Int, name: String, rgb: Int) {
+    private fun setColorUniform3Loc(locId: Int, rgb: Int) {
         GLES20.glUniform3f(
-            GLES20.glGetUniformLocation(prog, name),
+            locId,
             ((rgb ushr 16) and 0xFF) / 255f,
             ((rgb ushr 8) and 0xFF) / 255f,
             (rgb and 0xFF) / 255f
         )
     }
 
-    private fun setColorUniform4(prog: Int, name: String, argb: Int) {
+    private fun setColorUniform4Loc(locId: Int, argb: Int) {
+        val rawA = (argb ushr 24) and 0xFF
         GLES20.glUniform4f(
-            GLES20.glGetUniformLocation(prog, name),
+            locId,
             ((argb ushr 16) and 0xFF) / 255f,
             ((argb ushr 8) and 0xFF) / 255f,
             (argb and 0xFF) / 255f,
-            ((argb ushr 24) and 0xFF) / 255f
+            if (rawA == 0 && (argb and 0x00FFFFFF) != 0) 1f else rawA / 255f
         )
     }
 
@@ -946,18 +1104,26 @@ private class M3gEglRenderer {
             varying vec2 vTexCoord;
             varying vec3 vNormalView;
             varying float vViewDist;
+            vec3 safeNorm(vec3 v) {
+                float len = length(v);
+                return (len > 0.0001) ? (v / len) : vec3(0.0, 0.0, 1.0);
+            }
             void main() {
                 vec4 p = vec4(aPosition, 1.0);
                 vec4 vp = uMvMatrix * p;
                 vViewDist = length(vp.xyz);
-                vNormalView = normalize(mat3(uMvMatrix) * aNormal);
+                vNormalView = safeNorm(mat3(uMvMatrix) * aNormal);
                 vColor = aColor;
                 vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
                 gl_Position = uMvpMatrix * p;
             }
         """.trimIndent()
         val fs = """
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             uniform sampler2D uTexture;
             uniform int uHasTex;
             uniform int uTexMode;
@@ -978,12 +1144,16 @@ private class M3gEglRenderer {
             varying vec2 vTexCoord;
             varying vec3 vNormalView;
             varying float vViewDist;
+            vec3 safeNormFrag(vec3 v) {
+                float len = length(v);
+                return (len > 0.0001) ? (v / len) : vec3(0.0, 0.0, 1.0);
+            }
             void main() {
                 vec4 baseCol = vColor;
                 if (uUseLighting != 0) {
                     vec3 amb = (uVertexColorTrack != 0) ? vColor.rgb : uMatAmbient;
                     vec4 diff = (uVertexColorTrack != 0) ? vColor : uMatDiffuse;
-                    float ndl = max(dot(normalize(vNormalView), normalize(uLightDir)), 0.0);
+                    float ndl = max(dot(safeNormFrag(vNormalView), safeNormFrag(uLightDir)), 0.0);
                     vec3 lit = uMatEmissive + amb * uLightAmbient + diff.rgb * uLightColor * ndl;
                     baseCol = vec4(clamp(lit, 0.0, 1.0), diff.a);
                 }
@@ -1047,9 +1217,14 @@ private class M3gEglRenderer {
                     val texIds = texCache.values.map { it.first }.toIntArray()
                     if (texIds.isNotEmpty()) GLES20.glDeleteTextures(texIds.size, texIds, 0)
                     texCache.clear()
+                    if (backdropTexId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(backdropTexId), 0)
+                        backdropTexId = 0
+                    }
                     if (programId != 0) {
                         GLES20.glDeleteProgram(programId)
                         programId = 0
+                        locs = null
                     }
                     if (eglSurface != null && eglSurface !== EGL14.EGL_NO_SURFACE) {
                         EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -1064,6 +1239,8 @@ private class M3gEglRenderer {
                     eglDisplay = null
                 }.get()
             }
+            queuedCommands.clear()
+            frameExistingBitmap = null
             readbackByteBuf = null
             scratchPosBuf = null
             scratchNormBuf = null

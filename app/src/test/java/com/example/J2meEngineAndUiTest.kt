@@ -1507,6 +1507,108 @@ class J2meEngineAndUiTest {
         runtime.release()
         scope.cancel()
     }
+
+    @Test
+    fun streamingJarFileLifecycleLaunchesStopsAndSwitchesCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempDir = kotlin.io.path.createTempDirectory("j2me_stream_e2e").toFile()
+        try {
+            val jar1File = File(tempDir, "m3g_racer.jar").apply { writeBytes(buildRealM3g3dGameJar()) }
+            val jar2File = File(tempDir, "snake_neon.jar").apply {
+                context.assets.open("games/snake_neon.jar").use { inp -> outputStream().use { inp.copyTo(it) } }
+            }
+
+            val engine = J2meEngine(context)
+            // 1. Launch Game 1 from File (streaming ZipFile mode)
+            engine.startJarFile("e2e_m3g", jar1File)
+            val dl1 = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < dl1 && engine.frameBitmap.value == null) {
+                Thread.sleep(40L)
+            }
+            assertNotNull("Expected first frame from streaming Game 1", engine.frameBitmap.value)
+            val st1 = engine.sessionState.value as? EmulatorSessionState.Running
+            assertNotNull("Expected Running state for Game 1, got ${engine.sessionState.value}", st1)
+            assertTrue("Expected non-zero FPS for Game 1, got ${st1!!.realFps}", st1.realFps >= 1)
+
+            // 2. Stop Game 1 cleanly
+            engine.stop()
+            assertNull(engine.frameBitmap.value)
+            assertTrue(engine.sessionState.value is EmulatorSessionState.Idle)
+
+            // 3. Switch & launch Game 2 from File
+            engine.startJarFile("e2e_snake", jar2File)
+            val dl2 = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < dl2 && engine.frameBitmap.value == null) {
+                Thread.sleep(40L)
+            }
+            assertNotNull("Expected first frame from streaming Game 2", engine.frameBitmap.value)
+            val st2 = engine.sessionState.value as? EmulatorSessionState.Running
+            assertNotNull("Expected Running state for Game 2, got ${engine.sessionState.value}", st2)
+            assertTrue("Expected non-zero FPS for Game 2, got ${st2!!.realFps}", st2.realFps >= 1)
+
+            engine.resetEngine()
+            assertTrue(engine.sessionState.value is EmulatorSessionState.Idle)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun threadCurrentThreadIdentityMatchesAcrossCallsAndWorkerExceptionsRecover() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val vm = VmInterpreter(emptyMap(), scope)
+        val rt = MidpRuntime(
+            interpreter = vm,
+            screenWidth = 128,
+            screenHeight = 128,
+            resources = emptyMap(),
+            appProperties = emptyMap(),
+            rmsManager = RecordStoreManager(File(context.cacheDir, "test_rms_tid")),
+            audioPlayer = AudioTonePlayer(scope),
+            onFrameReady = {},
+            onVibrate = {},
+            onNotifyDestroyed = {}
+        )
+        vm.runtime = rt
+        val (_, t1) = rt.invokeNative("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", null, emptyList())
+        val (_, t2) = rt.invokeNative("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", null, emptyList())
+        assertTrue("Consecutive currentThread() calls on same thread must return identical VmObject ref", t1 === t2)
+        rt.release()
+        scope.cancel()
+
+        // Verify silent MIDlet triggers clean timeout Error state without crashing
+        val silentMidletBytes = SimpleClassBuilder("com/silent/SilentMidlet", "javax/microedition/midlet/MIDlet").apply {
+            val cInit = addMethodRef("javax/microedition/midlet/MIDlet", "<init>", "()V")
+            addMethod("<init>", "()V") { aload(0); invokespecial(cInit); vreturn() }
+            addMethod("startApp", "()V") { vreturn() }
+            addMethod("pauseApp", "()V") { vreturn() }
+            addMethod("destroyApp", "(Z)V") { vreturn() }
+        }.build()
+        val silentJar = packageSingleClassJar("Silent Hang Test", "com.silent.SilentMidlet", silentMidletBytes)
+
+        val engine = J2meEngine(context)
+        engine.startJar("silent_hang", silentJar, initTimeoutMs = 500L)
+        val timeoutDl = System.currentTimeMillis() + 4000L
+        while (System.currentTimeMillis() < timeoutDl && engine.sessionState.value !is EmulatorSessionState.Error) {
+            Thread.sleep(40L)
+        }
+        val errState = engine.sessionState.value as? EmulatorSessionState.Error
+        assertNotNull("Silent non-drawing MIDlet should cleanly transition to Error state, got ${engine.sessionState.value}", errState)
+        assertTrue("CrashReportManager should log timeout crash", engine.crashReportManager.reports.value.isNotEmpty())
+
+        // Verify uncaught background exception handler recovers cleanly into Error state
+        engine.startJar("bg_crash", buildRealM3g3dGameJar(), initTimeoutMs = 5000L)
+        val runDl = System.currentTimeMillis() + 4000L
+        while (System.currentTimeMillis() < runDl && engine.frameBitmap.value == null) {
+            Thread.sleep(40L)
+        }
+        engine.handleUncaughtBackgroundException("J2ME-Worker-9", IllegalStateException("Simulated worker boom"))
+        val bgErr = engine.sessionState.value as? EmulatorSessionState.Error
+        assertNotNull("Uncaught worker exception must transition to Error card safely", bgErr)
+        assertTrue(bgErr!!.traceback.contains("Simulated worker boom"))
+        engine.resetEngine()
+    }
 }
 
 

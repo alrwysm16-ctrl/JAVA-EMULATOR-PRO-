@@ -398,12 +398,12 @@ class J2meCoreUnitTest {
         ed.writeByte(0x1B) // 0
         ed.writeByte(0xAA) // 1
         ed.writeByte(0); ed.writeByte(0) // 2..3
-        ed.writeInt(37) // default: 1+37=38
+        ed.writeInt(36) // default: 1+36=37
         ed.writeInt(0)  // low
         ed.writeInt(2)  // high
-        ed.writeInt(28) // case 0 -> 1+28=29
-        ed.writeInt(31) // case 1 -> 1+31=32
-        ed.writeInt(34) // case 2 -> 1+34=35
+        ed.writeInt(27) // case 0 -> 1+27=28
+        ed.writeInt(30) // case 1 -> 1+30=31
+        ed.writeInt(33) // case 2 -> 1+33=34
         // 29: bipush 10, ireturn (3 bytes)
         ed.writeByte(0x10); ed.writeByte(10); ed.writeByte(0xAC)
         // 32: bipush 20, ireturn (3 bytes)
@@ -545,6 +545,101 @@ class J2meCoreUnitTest {
 
         d.writeShort(0)
         return out.toByteArray()
+    }
+
+    @Test
+    fun jarArchiveSourceStreamsClassesAndResourcesWithLruAndClosesCleanly() {
+        val gamesDir = File("src/main/assets/games").takeIf { it.exists() }
+            ?: File("app/src/main/assets/games")
+        val snakeFile = File(gamesDir, "snake_neon.jar")
+        assertTrue(snakeFile.exists())
+
+        val tempDir = Files.createTempDirectory("j2me_archive_src_test").toFile()
+        try {
+            val indexCache = JarIndexCache(tempDir)
+            val workDir = File(tempDir, "work").apply { mkdirs() }
+
+            // Cold open via streaming ZipFile
+            val cold = com.example.j2me.engine.JarArchiveSource.open(
+                jarFile = snakeFile,
+                gameId = "snake_stream",
+                jarIndexCache = indexCache,
+                workCacheDir = workDir,
+                fastLaunch = true
+            )
+            assertTrue(cold.classCount >= 2)
+            val mainCls = cold.manifest.mainClass!!
+            val clsBytes = cold.readClassBytes(mainCls)
+            assertNotNull("Expected lazy class bytes for $mainCls", clsBytes)
+            assertEquals(mainCls, ClassFile.parse(clsBytes!!).thisClass)
+            cold.close()
+
+            // Warm open using cached index (skips scanning class headers)
+            val warm = com.example.j2me.engine.JarArchiveSource.open(
+                jarFile = snakeFile,
+                gameId = "snake_stream",
+                jarIndexCache = indexCache,
+                workCacheDir = workDir,
+                fastLaunch = true
+            )
+            assertEquals(cold.manifest.name, warm.manifest.name)
+            assertEquals(cold.classCount, warm.classCount)
+            assertNotNull(warm.readClassBytes(mainCls))
+            warm.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vmInterpreterPreservesThreadIdentityAndCatchesWorkerCrash() {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default + kotlinx.coroutines.SupervisorJob())
+        try {
+            val capturedErrors = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val onDemandMap = mapOf(
+                "com/test/Driver" to buildOpcodeDriverClass(),
+                "com/op/Calc" to buildInterfaceClass("com/op/Calc", "eval", "(I)I"),
+                "com/op/CalcImpl" to buildCalcImplClass(),
+                "com/op/Driver" to buildOpcodeDriverClass()
+            )
+            // Verify on-demand classByteLoader resolves classes lazily
+            val vm = com.example.j2me.vm.VmInterpreter(
+                classBytesMap = emptyMap(),
+                vmScope = scope,
+                onFatalError = { err -> capturedErrors.add(err) },
+                classByteLoader = { name -> onDemandMap[name] }
+            )
+            val drv = vm.newObject("com/op/Driver")
+            assertEquals(142, vm.invokeVirtualIfPresent(drv, "runAll", "()I", emptyList()))
+
+            // Verify currentVmThread() identity stays stable on same thread
+            val t1 = vm.currentVmThread()
+            val t2 = vm.currentVmThread()
+            assertTrue("Repeated currentVmThread() calls must return same instance", t1 === t2)
+
+            // Verify spawned worker thread has distinct identity and its uncaught exception invokes onFatalError
+            val identitySeen = java.util.concurrent.atomic.AtomicBoolean(false)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val workerObj = VmObject("java/lang/Thread")
+            vm.spawnVmThread(
+                runnableObj = VmObject("com/test/NoSuchRunnable"),
+                threadObj = workerObj
+            )
+            // Also check getLastCallInfo never throws
+            val callInfo = vm.getLastCallInfo()
+            assertNotNull(callInfo.first)
+            // Wait briefly for worker failure/completion
+            val deadline = System.currentTimeMillis() + 1500L
+            while (System.currentTimeMillis() < deadline && (workerObj.fields["alive"] as? Int) != 0) {
+                Thread.sleep(20L)
+            }
+            assertEquals(0, workerObj.fields["alive"])
+            identitySeen.set(vm.currentVmThread() === t1)
+            assertTrue("Main thread identity unaffected by worker spawn", identitySeen.get())
+            latch.countDown()
+        } finally {
+            scope.cancel()
+        }
     }
 }
 

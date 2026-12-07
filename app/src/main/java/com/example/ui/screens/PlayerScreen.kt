@@ -71,7 +71,8 @@ fun PlayerScreen(
     viewModel: MainViewModel,
     strings: AppStrings,
     onExitPlayer: () -> Unit,
-    onOpenCustomizeControls: (gameId: String) -> Unit
+    onOpenCustomizeControls: (gameId: String) -> Unit,
+    onOpenLogs: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -316,6 +317,7 @@ fun PlayerScreen(
                         onAutoTryProfiles = { viewModel.startAutoTryProfiles() },
                         onCopyErrorReport = copyErrorReport,
                         onShareErrorReport = shareErrorReport,
+                        onOpenLogs = onOpenLogs,
                         onStopAndReset = {
                             viewModel.stopAndResetEngine()
                             onExitPlayer()
@@ -384,6 +386,7 @@ fun PlayerScreen(
                             onAutoTryProfiles = { viewModel.startAutoTryProfiles() },
                             onCopyErrorReport = copyErrorReport,
                             onShareErrorReport = shareErrorReport,
+                            onOpenLogs = onOpenLogs,
                             onStopAndReset = {
                                 viewModel.stopAndResetEngine()
                                 onExitPlayer()
@@ -824,6 +827,7 @@ private fun J2meDisplayViewport(
     onAutoTryProfiles: () -> Unit,
     onCopyErrorReport: (EmulatorSessionState.Error) -> Unit,
     onShareErrorReport: (EmulatorSessionState.Error) -> Unit,
+    onOpenLogs: () -> Unit,
     onStopAndReset: () -> Unit
 ) {
     val shape = RoundedCornerShape(if (crtFilter) 24.dp else 12.dp)
@@ -969,10 +973,16 @@ private fun J2meDisplayViewport(
                             Text(if (ar) "نسخ التقرير" else "Copy", maxLines = 1)
                         }
                         OutlinedButton(
+                            onClick = onOpenLogs,
+                            modifier = Modifier.weight(1f).testTag("player_error_logs_btn")
+                        ) {
+                            Text(if (ar) "عرض السجل" else "View Logs", maxLines = 1)
+                        }
+                        OutlinedButton(
                             onClick = { onShareErrorReport(session) },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (ar) "مشاركة" else "Share Log", maxLines = 1)
+                            Text(if (ar) "مشاركة" else "Share", maxLines = 1)
                         }
                     }
                     Spacer(Modifier.height(6.dp))

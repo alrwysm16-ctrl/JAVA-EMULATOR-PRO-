@@ -39,6 +39,7 @@ import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.GraphicsSurfaceProbe
 import com.example.j2me.engine.GraphicsSurfaceProbeResult
 import com.example.j2me.engine.J2meEngine
+import com.example.j2me.engine.JarArchiveSource
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.engine.PerGameOverride
 import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
@@ -293,29 +294,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isScanningCompatibility.value = true
             val list = withContext(Dispatchers.IO) {
+                val indexCache = JarIndexCache(app.filesDir)
+                val workCache = File(app.cacheDir, "jar_work").apply { mkdirs() }
                 allGames.value.mapNotNull { game ->
                     setGameStatus(game.id, GameLibraryStatus.INSPECTING)
-                    val bytes = repository.loadJarBytesForGame(game) ?: run {
+                    val jarFile = repository.resolveJarFileForGame(game) ?: run {
                         setGameStatus(game.id, GameLibraryStatus.FAILED)
                         return@mapNotNull null
                     }
-                    val parsed = runCatching {
-                        JarPackageParser.parseJarBytes(bytes, fallbackName = game.title)
+                    val archive = runCatching {
+                        JarArchiveSource.open(
+                            jarFile = jarFile,
+                            gameId = game.id,
+                            jarIndexCache = indexCache,
+                            workCacheDir = workCache,
+                            fastLaunch = true,
+                            fallbackName = game.title
+                        )
                     }.getOrNull() ?: run {
                         setGameStatus(game.id, GameLibraryStatus.FAILED)
                         return@mapNotNull null
                     }
-                    val verified = runtimeVerifiedIds.contains(game.id)
-                    setGameStatus(game.id, GameLibraryStatus.READY)
-                    GameCompatibilityReportItem(
-                        id = game.id,
-                        title = game.title,
-                        vendor = parsed.manifest.vendor,
-                        resolution = "${parsed.manifest.screenWidth}×${parsed.manifest.screenHeight}",
-                        isExternalInspection = false,
-                        gameEntity = game,
-                        report = parsed.compatibility.copy(testedRuntimeVerified = verified)
-                    )
+                    try {
+                        val verified = runtimeVerifiedIds.contains(game.id)
+                        setGameStatus(game.id, GameLibraryStatus.READY)
+                        GameCompatibilityReportItem(
+                            id = game.id,
+                            title = game.title,
+                            vendor = archive.manifest.vendor,
+                            resolution = "${archive.manifest.screenWidth}×${archive.manifest.screenHeight}",
+                            isExternalInspection = false,
+                            gameEntity = game,
+                            report = archive.compatibility.copy(testedRuntimeVerified = verified)
+                        )
+                    } finally {
+                        archive.close()
+                    }
                 }
             }
             _compatibilityReports.value = list
@@ -353,17 +367,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun inspectSingleGameCompatibility(game: GameEntity): JarCompatibilityReport? =
         withContext(Dispatchers.IO) {
             setGameStatus(game.id, GameLibraryStatus.INSPECTING)
-            val bytes = repository.loadJarBytesForGame(game) ?: run {
+            val jarFile = repository.resolveJarFileForGame(game) ?: run {
                 setGameStatus(game.id, GameLibraryStatus.FAILED)
                 return@withContext null
             }
-            val parsed = runCatching { JarPackageParser.parseJarBytes(bytes, fallbackName = game.title) }.getOrNull()
-                ?: run {
-                    setGameStatus(game.id, GameLibraryStatus.FAILED)
-                    return@withContext null
-                }
-            setGameStatus(game.id, GameLibraryStatus.READY)
-            parsed.compatibility.copy(testedRuntimeVerified = runtimeVerifiedIds.contains(game.id))
+            val indexCache = JarIndexCache(app.filesDir)
+            val workCache = File(app.cacheDir, "jar_work").apply { mkdirs() }
+            val archive = runCatching {
+                JarArchiveSource.open(
+                    jarFile = jarFile,
+                    gameId = game.id,
+                    jarIndexCache = indexCache,
+                    workCacheDir = workCache,
+                    fastLaunch = true,
+                    fallbackName = game.title
+                )
+            }.getOrNull() ?: run {
+                setGameStatus(game.id, GameLibraryStatus.FAILED)
+                return@withContext null
+            }
+            try {
+                setGameStatus(game.id, GameLibraryStatus.READY)
+                archive.compatibility.copy(testedRuntimeVerified = runtimeVerifiedIds.contains(game.id))
+            } finally {
+                archive.close()
+            }
         }
 
     fun dismissWelcomeDialog() {
@@ -414,8 +442,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _activeGame.value = game
             setGameStatus(game.id, GameLibraryStatus.PREPARING)
-            val bytes = repository.loadJarBytesForGame(game)
-            if (bytes == null) {
+            val jarFile = repository.resolveJarFileForGame(game)
+            val fallbackBytes = if (jarFile == null) repository.loadJarBytesForGame(game) else null
+            if (jarFile == null && fallbackBytes == null) {
                 setGameStatus(game.id, GameLibraryStatus.FAILED)
                 showMessage(if (settings.value.language == AppLanguage.AR) "تعذر العثور على ملف اللعبة" else "Game JAR file not found")
                 return@launch
@@ -451,21 +480,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 enableMascot3d = roomProfile?.enableMascot3d ?: enable3d,
                 scalingMode = override?.scalingMode ?: s.scalingMode.name.lowercase()
             )
-            val jadAttrs = game.localJadPath?.let { path ->
-                runCatching {
-                    val f = File(path)
-                    if (f.exists()) JarPackageParser.parseJadText(f.readText()) else emptyMap()
-                }.getOrDefault(emptyMap())
-            } ?: emptyMap()
+            val jadAttrs = withContext(Dispatchers.IO) {
+                game.localJadPath?.let { path ->
+                    runCatching {
+                        val f = File(path)
+                        if (f.exists()) JarPackageParser.parseJadText(f.readText()) else emptyMap()
+                    }.getOrDefault(emptyMap())
+                } ?: emptyMap()
+            }
             _isRecordingFrames.value = engine.isRecordingFrames
-            engine.startJar(
-                gameId = game.id,
-                jarBytes = bytes,
-                jadAttributes = jadAttrs,
-                overrideWidth = w,
-                overrideHeight = h,
-                config = config
-            )
+            if (jarFile != null) {
+                engine.startJarFile(
+                    gameId = game.id,
+                    jarFile = jarFile,
+                    jadAttributes = jadAttrs,
+                    overrideWidth = w,
+                    overrideHeight = h,
+                    config = config
+                )
+            } else {
+                engine.startJar(
+                    gameId = game.id,
+                    jarBytes = fallbackBytes!!,
+                    jadAttributes = jadAttrs,
+                    overrideWidth = w,
+                    overrideHeight = h,
+                    config = config
+                )
+            }
         }
     }
 
@@ -830,6 +872,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (engine.sessionState.value is EmulatorSessionState.Running) {
             engine.pause()
         }
+    }
+
+    fun releaseOnFinish() {
+        autoTryJob?.cancel()
+        if (engine.isRecordingFrames) engine.stopFrameRecording()
+        engine.resetEngine()
     }
 
     fun importJarUri(uri: Uri, onImported: ((GameEntity) -> Unit)? = null) {

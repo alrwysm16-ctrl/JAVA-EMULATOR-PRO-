@@ -647,7 +647,8 @@ fun MainAppShell(
                                                 onExitPlayer = { navController.popBackStack() },
                                                 onOpenCustomizeControls = { gid ->
                                                     navigateTo("customize_controls?profile=$gid")
-                                                }
+                                                },
+                                                onOpenLogs = { navigateTo("diagnostics") }
                                             )
                                         }
                                     }

@@ -200,11 +200,26 @@ fun SettingsScreen(
                 }
             }
 
-            // J2ME Emulation, Performance & Compatibility Profiles
+            // Compatibility Mode & J2ME Performance Card
             item {
-                NeonCard {
-                    Text(if (strings.isArabic) "الأداء والتوافق J2ME" else "J2ME Performance & Compatibility", style = MaterialTheme.typography.titleMedium, color = CyberCyan)
+                NeonCard(accentColor = RetroGold, modifier = Modifier.testTag("settings_compatibility_card")) {
+                    Text(
+                        text = if (strings.isArabic) "وضع التوافق (Compatibility Mode)" else "Compatibility Mode & Performance",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RetroGold,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (strings.isArabic) "اضبط الدقة المنخفضة، الذاكرة، ومصدر الصوت لحل مشاكل البطء أو الشاشة السوداء"
+                        else "Tune resolution presets, sound toggle, heap size, and device profile for legacy JARs",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(Modifier.height(6.dp))
+                    SettingsSwitchRow(if (strings.isArabic) "تشغيل / إيقاف الصوت (إيقافه يسرّع بعض الألعاب)" else "Audio Playback (Mute for speed)", settings.soundEnabled) { v ->
+                        onUpdateSettings { it.copy(soundEnabled = v) }
+                    }
                     SettingsSwitchRow(if (strings.isArabic) "التشغيل السريع (Fast Launch Index)" else "Fast Launch Cache", settings.fastLaunch) { v ->
                         onUpdateSettings { it.copy(fastLaunch = v) }
                     }
@@ -249,7 +264,7 @@ fun SettingsScreen(
                     }
 
                     Spacer(Modifier.height(6.dp))
-                    Text(if (strings.isArabic) "دقة الشاشة الافتراضية" else "Default Screen Resolution", style = MaterialTheme.typography.labelLarge)
+                    Text(if (strings.isArabic) "تخفيض دقة الشاشة (Resolution Presets)" else "Resolution Presets", style = MaterialTheme.typography.labelLarge)
                     val resolutions = listOf(128 to 160, 176 to 208, 240 to 320, 320 to 240)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(resolutions) { (w, h) ->

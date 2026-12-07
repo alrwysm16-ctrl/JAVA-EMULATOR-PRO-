@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import com.example.j2me.engine.CompatibilityProfile
 import com.example.j2me.engine.GraphicsQuality
+import com.example.j2me.engine.JarArchiveSource
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.parser.JarPackageParser
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
@@ -98,6 +101,25 @@ class EmulatorRepository(
         profileDao.deleteByGameId(gameId)
     }
 
+    suspend fun resolveJarFileForGame(game: GameEntity): File? = withContext(Dispatchers.IO) {
+        when {
+            game.localJarPath != null -> File(game.localJarPath).takeIf { it.exists() && it.length() > 0L }
+            game.assetPath != null -> runCatching {
+                val cacheDir = File(context.filesDir, "cache_jars").apply { mkdirs() }
+                val outFile = File(cacheDir, "${game.id}.jar")
+                if (!outFile.exists() || outFile.length() <= 0L) {
+                    context.assets.open(game.assetPath).use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            input.copyTo(output, 16 * 1024)
+                        }
+                    }
+                }
+                outFile.takeIf { it.exists() && it.length() > 0L }
+            }.getOrNull()
+            else -> null
+        }
+    }
+
     suspend fun loadJarBytesForGame(game: GameEntity): ByteArray? = withContext(Dispatchers.IO) {
         when {
             game.localJarPath != null -> File(game.localJarPath).takeIf { it.exists() }?.readBytes()
@@ -113,30 +135,34 @@ class EmulatorRepository(
         pairedJadAttributes: Map<String, String> = emptyMap(),
         preferredCategory: GameCategory = GameCategory.ARCADE
     ): ImportResult = withContext(Dispatchers.IO) {
+        val stagingFile = File.createTempFile("import_stage_", ".jar", context.cacheDir)
         runCatching {
             val fileName = resolveFileName(uri) ?: "game.jar"
             val isJad = fileName.lowercase().endsWith(".jad")
-            val maxBytes = if (isJad) 2 * 1024 * 1024 else MAX_IMPORT_JAR_BYTES
-            var bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                readStreamBounded(stream, maxBytes)
-            } ?: return@withContext ImportResult.Error("Unable to read selected file")
-
-            if (bytes.isEmpty()) {
-                return@withContext ImportResult.Error("Selected file is empty (0 bytes)")
-            }
-
             var mergedJadAttrs = pairedJadAttributes
             var savedJadText: String? = null
+            val incomingSize: Long
+            val incomingHash: String
+
             if (isJad) {
-                val jadText = bytes.toString(Charsets.UTF_8)
+                val jadBytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    readStreamBounded(stream, 2 * 1024 * 1024)
+                } ?: return@withContext ImportResult.Error("Unable to read selected file")
+                if (jadBytes.isEmpty()) {
+                    return@withContext ImportResult.Error("Selected file is empty (0 bytes)")
+                }
+                val jadText = jadBytes.toString(Charsets.UTF_8)
                 val jadMap = JarPackageParser.parseJadText(jadText)
                 mergedJadAttrs = jadMap + pairedJadAttributes
                 val name = jadMap["MIDlet-Name"] ?: fileName.substringBeforeLast('.')
                 val jarUrl = jadMap["MIDlet-Jar-URL"]?.trim()
                 if (jarUrl != null && (jarUrl.startsWith("http://", ignoreCase = true) || jarUrl.startsWith("https://", ignoreCase = true))) {
-                    val downloaded = runCatching { downloadUrlBounded(jarUrl, MAX_IMPORT_JAR_BYTES) }.getOrNull()
-                    if (downloaded != null && downloaded.size >= 4 && downloaded[0] == 0x50.toByte() && downloaded[1] == 0x4B.toByte()) {
-                        bytes = downloaded
+                    val downloaded = runCatching {
+                        downloadUrlToFileBounded(jarUrl, stagingFile, MAX_IMPORT_JAR_BYTES.toLong())
+                    }.getOrNull()
+                    if (downloaded != null && downloaded.first >= 4L && hasZipHeader(stagingFile)) {
+                        incomingSize = downloaded.first
+                        incomingHash = downloaded.second
                         savedJadText = jadText
                     } else {
                         return@withContext ImportResult.Error(
@@ -148,33 +174,51 @@ class EmulatorRepository(
                         "JAD parsed ($name). Select the matching .JAR file to launch or import."
                     )
                 }
+            } else {
+                val streamed = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    copyStreamToFileAndDigest(stream, stagingFile, MAX_IMPORT_JAR_BYTES.toLong())
+                } ?: return@withContext ImportResult.Error("Unable to read selected file")
+                incomingSize = streamed.first
+                incomingHash = streamed.second
             }
 
-            if (bytes.size < 2 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+            if (incomingSize == 0L) {
+                return@withContext ImportResult.Error("Selected file is empty (0 bytes)")
+            }
+            if (incomingSize < 4L || !hasZipHeader(stagingFile)) {
                 return@withContext ImportResult.Error("Selected file is not a valid JAR/ZIP archive (missing PK header)")
             }
 
-            // Duplicate check against existing local JARs by SHA-256 content hash
-            val incomingHash = sha256Hex(bytes)
+            // Streaming SHA-256 duplicate check (no readBytes() in RAM)
             val existingLocal = gameDao.getAllOnce().firstOrNull { g ->
                 !g.isBuiltIn && g.localJarPath?.let { path ->
                     val f = File(path)
-                    f.exists() && f.length() == bytes.size.toLong() && sha256Hex(f.readBytes()) == incomingHash
+                    f.exists() && f.length() == incomingSize && sha256File(f) == incomingHash
                 } == true
             }
             if (existingLocal != null) {
                 return@withContext ImportResult.Success(existingLocal, alreadyExists = true)
             }
 
-            val parsed = JarPackageParser.parseJarBytes(
-                jarBytes = bytes,
-                jadAttributes = mergedJadAttrs,
-                fallbackName = fileName.substringBeforeLast('.')
-            )
             val id = "local_${UUID.randomUUID().toString().take(8)}"
             val jarDir = File(context.filesDir, "jars").apply { mkdirs() }
             val jarFile = File(jarDir, "$id.jar")
-            jarFile.writeBytes(bytes)
+            copyFile(stagingFile, jarFile)
+
+            val indexCache = JarIndexCache(context.filesDir)
+            val workCache = File(context.cacheDir, "jar_work").apply { mkdirs() }
+            val archive = JarArchiveSource.open(
+                jarFile = jarFile,
+                gameId = id,
+                jadAttributes = mergedJadAttrs,
+                jarIndexCache = indexCache,
+                workCacheDir = workCache,
+                fastLaunch = true,
+                fallbackName = fileName.substringBeforeLast('.')
+            )
+            val manifest = archive.manifest
+            val iconBytes = archive.iconBytes
+            archive.close()
 
             var jadPath: String? = null
             if (savedJadText != null) {
@@ -184,23 +228,23 @@ class EmulatorRepository(
             }
 
             var coverPath: String? = null
-            if (parsed.iconBytes != null) {
+            if (iconBytes != null) {
                 val covDir = File(context.filesDir, "covers").apply { mkdirs() }
                 val covFile = File(covDir, "$id.png")
-                covFile.writeBytes(parsed.iconBytes)
+                covFile.writeBytes(iconBytes)
                 coverPath = covFile.absolutePath
             }
 
             val game = GameEntity(
                 id = id,
-                title = parsed.manifest.name,
-                descriptionAr = parsed.manifest.description.ifBlank { "لعبة جافا مستوردة (${parsed.manifest.profile})" },
-                descriptionEn = parsed.manifest.description.ifBlank { "Imported J2ME MIDlet (${parsed.manifest.profile})" },
-                developer = parsed.manifest.vendor,
-                version = parsed.manifest.version,
-                fileSizeBytes = bytes.size.toLong(),
-                screenWidth = parsed.manifest.screenWidth,
-                screenHeight = parsed.manifest.screenHeight,
+                title = manifest.name,
+                descriptionAr = manifest.description.ifBlank { "لعبة جافا مستوردة (${manifest.profile})" },
+                descriptionEn = manifest.description.ifBlank { "Imported J2ME MIDlet (${manifest.profile})" },
+                developer = manifest.vendor,
+                version = manifest.version,
+                fileSizeBytes = incomingSize,
+                screenWidth = manifest.screenWidth,
+                screenHeight = manifest.screenHeight,
                 category = preferredCategory.name,
                 isBuiltIn = false,
                 assetPath = null,
@@ -208,25 +252,27 @@ class EmulatorRepository(
                 localJadPath = jadPath,
                 coverImagePath = coverPath,
                 accentColorHex = 0xFF9D4EDD,
-                midpProfile = parsed.manifest.profile,
-                cldcConfig = parsed.manifest.configuration,
+                midpProfile = manifest.profile,
+                cldcConfig = manifest.configuration,
                 addedAt = System.currentTimeMillis()
             )
             gameDao.upsert(game)
             ImportResult.Success(game, alreadyExists = false)
         }.getOrElse { t ->
             ImportResult.Error(t.message ?: "Invalid JAR package")
+        }.also {
+            runCatching { stagingFile.delete() }
         }
     }
 
-    private fun downloadUrlBounded(url: String, maxBytes: Int): ByteArray {
+    private fun downloadUrlToFileBounded(url: String, dest: File, maxBytes: Long): Pair<Long, String> {
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 15000
             readTimeout = 15000
             instanceFollowRedirects = true
         }
         return try {
-            conn.inputStream.use { readStreamBounded(it, maxBytes) }
+            conn.inputStream.use { copyStreamToFileAndDigest(it, dest, maxBytes) }
         } finally {
             conn.disconnect()
         }
@@ -259,55 +305,68 @@ class EmulatorRepository(
         uri: Uri,
         pairedJadAttributes: Map<String, String> = emptyMap()
     ): ImportResult = withContext(Dispatchers.IO) {
+        val stagingFile = File.createTempFile("reimport_stage_", ".jar", context.cacheDir)
         runCatching {
             val existing = gameDao.getById(gameId)
                 ?: return@withContext importJarOrJadFromUri(uri, pairedJadAttributes)
             val fileName = resolveFileName(uri) ?: "${existing.title}.jar"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                readStreamBounded(stream, MAX_IMPORT_JAR_BYTES)
-            } ?: return@withContext ImportResult.Error("Unable to read selected file")
             if (fileName.lowercase().endsWith(".jad")) {
                 return@withContext ImportResult.Error("Select the matching .JAR file to replace this game.")
             }
-            if (bytes.size < 2 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+            val streamed = context.contentResolver.openInputStream(uri)?.use { stream ->
+                copyStreamToFileAndDigest(stream, stagingFile, MAX_IMPORT_JAR_BYTES.toLong())
+            } ?: return@withContext ImportResult.Error("Unable to read selected file")
+            val incomingSize = streamed.first
+            if (incomingSize < 4L || !hasZipHeader(stagingFile)) {
                 return@withContext ImportResult.Error("Selected file is not a valid JAR/ZIP archive (missing PK header)")
             }
-            val parsed = JarPackageParser.parseJarBytes(
-                jarBytes = bytes,
-                jadAttributes = pairedJadAttributes,
-                fallbackName = existing.title
-            )
             val jarDir = File(context.filesDir, "jars").apply { mkdirs() }
             val jarFile = File(jarDir, "$gameId.jar")
-            jarFile.writeBytes(bytes)
-            JarIndexCache(context.filesDir).invalidate(gameId)
+            copyFile(stagingFile, jarFile)
+            val indexCache = JarIndexCache(context.filesDir)
+            indexCache.invalidate(gameId)
+            val workCache = File(context.cacheDir, "jar_work").apply { mkdirs() }
+            val archive = JarArchiveSource.open(
+                jarFile = jarFile,
+                gameId = gameId,
+                jadAttributes = pairedJadAttributes,
+                jarIndexCache = indexCache,
+                workCacheDir = workCache,
+                fastLaunch = false,
+                fallbackName = existing.title
+            )
+            val manifest = archive.manifest
+            val iconBytes = archive.iconBytes
+            archive.close()
 
             var coverPath = existing.coverImagePath
-            if (parsed.iconBytes != null) {
+            if (iconBytes != null) {
                 val covDir = File(context.filesDir, "covers").apply { mkdirs() }
                 val covFile = File(covDir, "$gameId.png")
-                covFile.writeBytes(parsed.iconBytes)
+                covFile.writeBytes(iconBytes)
                 coverPath = covFile.absolutePath
             }
             val updated = existing.copy(
-                title = parsed.manifest.name.ifBlank { existing.title },
-                developer = parsed.manifest.vendor.ifBlank { existing.developer },
-                version = parsed.manifest.version.ifBlank { existing.version },
-                fileSizeBytes = bytes.size.toLong(),
-                screenWidth = parsed.manifest.screenWidth,
-                screenHeight = parsed.manifest.screenHeight,
+                title = manifest.name.ifBlank { existing.title },
+                developer = manifest.vendor.ifBlank { existing.developer },
+                version = manifest.version.ifBlank { existing.version },
+                fileSizeBytes = incomingSize,
+                screenWidth = manifest.screenWidth,
+                screenHeight = manifest.screenHeight,
                 isBuiltIn = false,
                 assetPath = null,
                 localJarPath = jarFile.absolutePath,
                 coverImagePath = coverPath,
-                midpProfile = parsed.manifest.profile,
-                cldcConfig = parsed.manifest.configuration,
+                midpProfile = manifest.profile,
+                cldcConfig = manifest.configuration,
                 addedAt = System.currentTimeMillis()
             )
             gameDao.upsert(updated)
             ImportResult.Success(updated)
         }.getOrElse { t ->
             ImportResult.Error(t.message ?: "Failed to re-import JAR")
+        }.also {
+            runCatching { stagingFile.delete() }
         }
     }
 
@@ -507,6 +566,63 @@ class EmulatorRepository(
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
+    private fun copyStreamToFileAndDigest(input: InputStream, dest: File, maxBytes: Long): Pair<Long, String> {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        FileOutputStream(dest).use { out ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds maximum supported JAR size (${maxBytes / (1024 * 1024)} MB)")
+                }
+                md.update(buf, 0, read)
+                out.write(buf, 0, read)
+            }
+        }
+        val hash = md.digest().joinToString("") { "%02x".format(it) }
+        return total to hash
+    }
+
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                md.update(buf, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hasZipHeader(file: File): Boolean {
+        val probe = ByteArray(4096)
+        val n = FileInputStream(file).use { it.read(probe) }
+        if (n < 4) return false
+        for (i in 0..(n - 4)) {
+            if (probe[i] == 0x50.toByte() &&
+                probe[i + 1] == 0x4B.toByte() &&
+                probe[i + 2] == 0x03.toByte() &&
+                probe[i + 3] == 0x04.toByte()
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun copyFile(src: File, dst: File) {
+        FileInputStream(src).use { input ->
+            FileOutputStream(dst).use { out ->
+                input.copyTo(out, 16 * 1024)
+            }
+        }
+    }
+
     private fun readStreamBounded(input: InputStream, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
@@ -521,11 +637,6 @@ class EmulatorRepository(
             out.write(buf, 0, read)
         }
         return out.toByteArray()
-    }
-
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
     }
 
     companion object {
