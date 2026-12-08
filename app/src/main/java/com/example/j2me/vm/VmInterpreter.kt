@@ -105,64 +105,72 @@ class VmInterpreter(
     }
 
     fun startEventLoop() {
-        threadPool.execute {
-            try {
-                while (!isStopped && !Thread.currentThread().isInterrupted) {
-                    val task = try {
-                        eventQueue.poll(50L, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        break
-                    } ?: continue
-                    if (isStopped) break
-                    waitIfPaused()
-                    try {
-                        task()
-                    } catch (_: VmStoppedException) {
-                        break
-                    } catch (_: InterruptedException) {
-                        break
-                    } catch (t: Throwable) {
-                        reportVmException(t)
-                    }
-                }
-            } catch (_: VmStoppedException) {
-            }
-        }
-
-        threadPool.execute {
-            try {
-                while (!isStopped && !Thread.currentThread().isInterrupted) {
-                    while (!repaintRequested.getAndSet(false)) {
-                        if (isStopped) return@execute
-                        synchronized(repaintWakeLock) {
-                            repaintWakeLock.wait(50L)
-                        }
-                    }
-                    if (isStopped) break
-                    waitIfPaused()
-                    val frameStart = System.currentTimeMillis()
-                    try {
-                        runtime.dispatchRepaint()
-                    } catch (_: VmStoppedException) {
-                        break
-                    } catch (_: InterruptedException) {
-                        break
-                    } catch (t: Throwable) {
-                        reportVmException(t)
-                    }
-                    val effectiveFps = (targetFpsLimit.coerceIn(15, 120) * speedMultiplier.coerceIn(0.25f, 4.0f))
-                    val frameIntervalMs = (1000f / effectiveFps).toLong().coerceAtLeast(4L)
-                    val elapsed = System.currentTimeMillis() - frameStart
-                    val remain = frameIntervalMs - elapsed
-                    if (remain > 1L) {
-                        try {
-                            Thread.sleep(remain)
+        runCatching {
+            threadPool.execute {
+                try {
+                    while (!isStopped && !Thread.currentThread().isInterrupted) {
+                        val task = try {
+                            eventQueue.poll(50L, TimeUnit.MILLISECONDS)
                         } catch (_: InterruptedException) {
                             break
+                        } ?: continue
+                        if (isStopped) break
+                        waitIfPaused()
+                        try {
+                            task()
+                        } catch (_: VmStoppedException) {
+                            break
+                        } catch (_: InterruptedException) {
+                            break
+                        } catch (t: Throwable) {
+                            reportVmException(t)
                         }
                     }
+                } catch (_: VmStoppedException) {
+                } catch (_: InterruptedException) {
+                } catch (t: Throwable) {
+                    if (!isStopped) reportVmException(t)
                 }
-            } catch (_: VmStoppedException) {
+            }
+
+            threadPool.execute {
+                try {
+                    while (!isStopped && !Thread.currentThread().isInterrupted) {
+                        while (!repaintRequested.getAndSet(false)) {
+                            if (isStopped || Thread.currentThread().isInterrupted) return@execute
+                            synchronized(repaintWakeLock) {
+                                repaintWakeLock.wait(50L)
+                            }
+                        }
+                        if (isStopped || Thread.currentThread().isInterrupted) break
+                        waitIfPaused()
+                        val frameStart = System.currentTimeMillis()
+                        try {
+                            runtime.dispatchRepaint()
+                        } catch (_: VmStoppedException) {
+                            break
+                        } catch (_: InterruptedException) {
+                            break
+                        } catch (t: Throwable) {
+                            reportVmException(t)
+                        }
+                        val effectiveFps = (targetFpsLimit.coerceIn(15, 120) * speedMultiplier.coerceIn(0.25f, 4.0f))
+                        val frameIntervalMs = (1000f / effectiveFps).toLong().coerceAtLeast(4L)
+                        val elapsed = System.currentTimeMillis() - frameStart
+                        val remain = frameIntervalMs - elapsed
+                        if (remain > 1L) {
+                            try {
+                                Thread.sleep(remain)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                } catch (_: VmStoppedException) {
+                } catch (_: InterruptedException) {
+                } catch (t: Throwable) {
+                    if (!isStopped) reportVmException(t)
+                }
             }
         }
     }
@@ -223,13 +231,15 @@ class VmInterpreter(
 
     fun launchBackground(block: () -> Unit) {
         if (!isStopped) {
-            threadPool.execute {
-                try {
-                    block()
-                } catch (_: VmStoppedException) {
-                } catch (_: InterruptedException) {
-                } catch (t: Throwable) {
-                    reportVmException(t)
+            runCatching {
+                threadPool.execute {
+                    try {
+                        block()
+                    } catch (_: VmStoppedException) {
+                    } catch (_: InterruptedException) {
+                    } catch (t: Throwable) {
+                        if (!isStopped) reportVmException(t)
+                    }
                 }
             }
         }
@@ -238,25 +248,32 @@ class VmInterpreter(
     fun spawnVmThread(runnableObj: VmObject, threadObj: VmObject = runnableObj) {
         if (isStopped || threadCount.get() >= maxThreads) return
         threadCount.incrementAndGet()
-        threadPool.execute {
-            currentVmThreadObj.set(threadObj)
-            threadObj.fields["alive"] = 1
-            try {
-                invokeVirtualIfPresent(runnableObj, "run", "()V", emptyList())
-            } catch (_: VmStoppedException) {
-            } catch (_: InterruptedException) {
-            } catch (t: Throwable) {
-                val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
-                reportVmException(t, isCriticalLoop = !hasDrawn)
-            } finally {
-                threadObj.fields["alive"] = 0
-                @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                synchronized(threadObj) {
-                    (threadObj as Object).notifyAll()
+        try {
+            threadPool.execute {
+                currentVmThreadObj.set(threadObj)
+                threadObj.fields["alive"] = 1
+                try {
+                    invokeVirtualIfPresent(runnableObj, "run", "()V", emptyList())
+                } catch (_: VmStoppedException) {
+                } catch (_: InterruptedException) {
+                } catch (t: Throwable) {
+                    if (!isStopped) {
+                        val hasDrawn = ::runtime.isInitialized && runtime.hasDrawnContent
+                        reportVmException(t, isCriticalLoop = !hasDrawn)
+                    }
+                } finally {
+                    threadObj.fields["alive"] = 0
+                    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+                    synchronized(threadObj) {
+                        (threadObj as Object).notifyAll()
+                    }
+                    currentVmThreadObj.remove()
+                    threadCount.decrementAndGet()
                 }
-                currentVmThreadObj.remove()
-                threadCount.decrementAndGet()
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            threadObj.fields["alive"] = 0
+            threadCount.decrementAndGet()
         }
     }
 
