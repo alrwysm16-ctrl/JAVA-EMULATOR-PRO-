@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES20
-import com.example.j2me.midp.MidpGraphics
+import javax.microedition.lcdui.Graphics
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -37,7 +37,7 @@ object GraphicsSurfaceProbe {
             probeBitmap.eraseColor(bgColor)
             val bgRead = probeBitmap.getPixel(1, 1)
 
-            val gfx = MidpGraphics(probeBitmap)
+            val gfx = Graphics(probeBitmap)
             gfx.setColor(0x00F5D4)
             gfx.fillRect(4, 4, w - 8, h - 8)
 

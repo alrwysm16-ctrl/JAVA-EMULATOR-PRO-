@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
@@ -27,6 +28,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.example.gamepad.GamepadControllerManager
 import com.example.gamepad.GamepadLiveState
+import com.example.j2me.dex.AsmClassRewriter
+import com.example.j2me.dex.ClassMetadataScanner
+import com.example.j2me.dex.JarToDexConverter
 import com.example.j2me.engine.CompatibilityProfile
 import com.example.j2me.engine.CrashReport
 import com.example.j2me.engine.DiagnosticLogEntry
@@ -34,6 +38,7 @@ import com.example.j2me.engine.DiagnosticsLogger
 import com.example.j2me.engine.EmulationConfig
 import com.example.j2me.engine.EmulatorSessionState
 import com.example.j2me.engine.GameLibraryStatus
+import com.example.j2me.engine.GameRuntimeCompatibilityReport
 import com.example.j2me.engine.GameSessionPhase
 import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.GraphicsSurfaceProbe
@@ -42,16 +47,16 @@ import com.example.j2me.engine.J2meEngine
 import com.example.j2me.engine.JarArchiveSource
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.engine.PerGameOverride
+import com.example.j2me.engine.RuntimeCompatibilityStatus
 import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
 import com.example.j2me.m3g.M3gBackground
 import com.example.j2me.m3g.M3gCamera
 import com.example.j2me.m3g.M3gGraphics3D
 import com.example.j2me.m3g.M3gWorld
-import com.example.j2me.midp.RecordStoreManager
 import com.example.j2me.parser.JarCompatibilityReport
 import com.example.j2me.parser.JarPackageParser
-import com.example.j2me.vm.ClassFile
-import com.example.j2me.vm.VmObject
+import com.example.j2me.runtime.J2meRuntimeHost
+import com.example.j2me.runtime.RecordStoreManager
 import com.example.ui.screens.GameCompatibilityReportItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -73,6 +78,14 @@ data class SelfTestResultItem(
     val titleEn: String,
     val passed: Boolean,
     val detail: String
+)
+
+data class ProcessCrashAlert(
+    val gameId: String,
+    val gameTitle: String,
+    val message: String,
+    val lastClassMethod: String,
+    val logText: String
 )
 
 enum class GameSortOrder(val ar: String, val en: String) {
@@ -185,6 +198,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoTryStatus = MutableStateFlow<String?>(null)
     val autoTryStatus: StateFlow<String?> = _autoTryStatus.asStateFlow()
 
+    private val _runtimeCompatibilityReports = MutableStateFlow<List<GameRuntimeCompatibilityReport>>(emptyList())
+    val runtimeCompatibilityReports: StateFlow<List<GameRuntimeCompatibilityReport>> = _runtimeCompatibilityReports.asStateFlow()
+
+    private val _processCrashAlert = MutableStateFlow<ProcessCrashAlert?>(null)
+    val processCrashAlert: StateFlow<ProcessCrashAlert?> = _processCrashAlert.asStateFlow()
+
     private var autoTryJob: Job? = null
     private val runtimeVerifiedIds = linkedSetOf<String>()
 
@@ -219,6 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.ensureSeeded()
             refreshStorageStats()
+            recoverOrRefreshCompatibilityReportsOnStartup()
             settingsStore.settingsFlow.collect { s ->
                 engine.soundEnabled = s.soundEnabled
                 engine.musicEnabled = s.musicEnabled
@@ -511,6 +531,258 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun prepareGamePlayerIntent(game: GameEntity): Intent? {
+        _activeGame.value = game
+        setGameStatus(game.id, GameLibraryStatus.PREPARING)
+        val jarFile = repository.resolveJarFileForGame(game)
+        if (jarFile == null) {
+            setGameStatus(game.id, GameLibraryStatus.FAILED)
+            showMessage(
+                if (settings.value.language == AppLanguage.AR) "تعذر العثور على ملف اللعبة"
+                else "Game JAR file not found"
+            )
+            return null
+        }
+        repository.markPlayed(game.id)
+        val s = settings.value
+        val roomProfile = withContext(Dispatchers.IO) { repository.getGameProfile(game.id) }
+        val override = roomProfile?.toPerGameOverride() ?: perGameOverrides.value[game.id]
+        val w = override?.width ?: if (s.compatibilityBoost) game.screenWidth else s.defaultWidth
+        val h = override?.height ?: if (s.compatibilityBoost) game.screenHeight else s.defaultHeight
+        val profile = override?.compatibilityProfileKey?.let { CompatibilityProfile.fromKey(it) } ?: s.compatibilityProfile
+        val quality = override?.graphicsQualityKey?.let { GraphicsQuality.fromKey(it) } ?: s.graphicsQuality
+        val speed = (override?.speedMultiplier ?: 1.0f).coerceIn(0.25f, 4.0f)
+        val jadAttrs = withContext(Dispatchers.IO) {
+            game.localJadPath?.let { path ->
+                runCatching {
+                    val f = File(path)
+                    if (f.exists()) JarPackageParser.parseJadText(f.readText()) else emptyMap()
+                }.getOrDefault(emptyMap())
+            } ?: emptyMap()
+        }
+        val jadJson = JSONObject().apply {
+            jadAttrs.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        val portraitButtons = getLayoutFor(game.id, s.controllerMode, isLandscape = false)
+        val landscapeButtons = getLayoutFor(game.id, s.controllerMode, isLandscape = true)
+
+        return Intent(app, GamePlayerActivity::class.java).apply {
+            putExtra(GamePlayerActivity.EXTRA_GAME_ID, game.id)
+            putExtra(GamePlayerActivity.EXTRA_GAME_TITLE, game.title)
+            putExtra(GamePlayerActivity.EXTRA_JAR_PATH, jarFile.absolutePath)
+            putExtra(GamePlayerActivity.EXTRA_JAD_ATTRIBUTES_JSON, jadJson)
+            putExtra(GamePlayerActivity.EXTRA_OVERRIDE_WIDTH, w)
+            putExtra(GamePlayerActivity.EXTRA_OVERRIDE_HEIGHT, h)
+            putExtra(GamePlayerActivity.EXTRA_LANGUAGE, s.language.name)
+            putExtra(GamePlayerActivity.EXTRA_IS_DARK_THEME, s.isDarkTheme)
+            putExtra(GamePlayerActivity.EXTRA_PALETTE, s.palette.name)
+            putExtra(GamePlayerActivity.EXTRA_SCALING_MODE, override?.scalingMode ?: s.scalingMode.name)
+            putExtra(GamePlayerActivity.EXTRA_SMOOTH_SCALING, s.smoothScaling)
+            putExtra(GamePlayerActivity.EXTRA_CRT_FILTER, s.crtFilter)
+            putExtra(GamePlayerActivity.EXTRA_SCANLINES, s.scanlines)
+            putExtra(GamePlayerActivity.EXTRA_SOUND_ENABLED, override?.soundEnabled ?: s.soundEnabled)
+            putExtra(GamePlayerActivity.EXTRA_MUSIC_ENABLED, s.musicEnabled)
+            putExtra(GamePlayerActivity.EXTRA_VOLUME_PERCENT, s.volumePercent)
+            putExtra(GamePlayerActivity.EXTRA_VIBRATION_ENABLED, s.vibrationEnabled)
+            putExtra(GamePlayerActivity.EXTRA_FPS_LIMIT, (override?.fpsLimit ?: s.fpsLimit).coerceIn(15, 60))
+            putExtra(GamePlayerActivity.EXTRA_SPEED_MULTIPLIER, speed)
+            putExtra(GamePlayerActivity.EXTRA_ALLOW_NETWORKING, override?.allowNetworking ?: false)
+            putExtra(GamePlayerActivity.EXTRA_ENABLE_3D, override?.enable3d ?: true)
+            putExtra(GamePlayerActivity.EXTRA_COMPAT_PROFILE, profile.key)
+            putExtra(GamePlayerActivity.EXTRA_GRAPHICS_QUALITY, quality.key)
+            putExtra(GamePlayerActivity.EXTRA_VIRTUAL_MEM_MB, override?.virtualMemoryMb ?: s.virtualMemoryMb)
+            putExtra(GamePlayerActivity.EXTRA_FAST_LAUNCH, s.fastLaunch)
+            putExtra(GamePlayerActivity.EXTRA_TEXTURE_CACHE, s.textureCacheEnabled)
+            putExtra(GamePlayerActivity.EXTRA_MIDP_VERSION, s.midpVersion)
+            putExtra(GamePlayerActivity.EXTRA_CLDC_VERSION, s.cldcVersion)
+            putExtra(GamePlayerActivity.EXTRA_SHOW_FPS, s.showFpsCounter)
+            putExtra(GamePlayerActivity.EXTRA_CONTROLLER_MODE, s.controllerMode.name)
+            putExtra(GamePlayerActivity.EXTRA_VIRTUAL_OPACITY, s.virtualOpacity)
+            putExtra(GamePlayerActivity.EXTRA_VIRTUAL_SCALE, s.virtualScale)
+            putExtra(GamePlayerActivity.EXTRA_HIDE_VIRTUAL_ON_GAMEPAD, s.hideVirtualOnGamepad)
+            putExtra(
+                GamePlayerActivity.EXTRA_CUSTOM_BUTTONS_PORTRAIT_JSON,
+                GamePlayerActivity.serializeButtonsJson(portraitButtons)
+            )
+            putExtra(
+                GamePlayerActivity.EXTRA_CUSTOM_BUTTONS_LANDSCAPE_JSON,
+                GamePlayerActivity.serializeButtonsJson(landscapeButtons)
+            )
+            putExtra(GamePlayerActivity.EXTRA_GAMEPAD_MAPPINGS_JSON, gamepadManager.exportMappingsJson())
+        }
+    }
+
+    private suspend fun recoverOrRefreshCompatibilityReportsOnStartup() {
+        val stale = withContext(Dispatchers.IO) {
+            val marker = engine.runtimeReportStore.readActiveSessionMarker()
+            if (marker != null) {
+                engine.crashReportManager.recordCrash(
+                    gameId = marker.gameId,
+                    gameTitle = marker.gameTitle,
+                    stage = marker.lastStage.ifBlank { "GAME_PROCESS" },
+                    errorType = "ProcessTerminated",
+                    message = "توقفت عملية اللعبة المعزولة بشكل غير متوقع (آخر مرحلة: ${marker.lastStage})",
+                    missingApis = emptyList(),
+                    throwable = null
+                )
+                engine.runtimeReportStore.saveReport(
+                    GameRuntimeCompatibilityReport(
+                        gameId = marker.gameId,
+                        gameTitle = marker.gameTitle,
+                        status = RuntimeCompatibilityStatus.FAILED,
+                        lastClassMethod = marker.lastClassMethod,
+                        errorMessage = "توقفت عملية اللعبة المعزولة بشكل غير متوقع",
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+                engine.runtimeReportStore.clearActiveSessionMarker()
+            }
+            engine.runtimeReportStore.loadAllReports()
+        }
+        _runtimeCompatibilityReports.value = stale
+    }
+
+    fun dismissProcessCrashAlert() {
+        _processCrashAlert.value = null
+    }
+
+    fun refreshRuntimeCompatibilityReports() {
+        viewModelScope.launch {
+            _runtimeCompatibilityReports.value = withContext(Dispatchers.IO) {
+                engine.runtimeReportStore.loadAllReports()
+            }
+        }
+    }
+
+    fun clearRuntimeCompatibilityReports() {
+        viewModelScope.launch(Dispatchers.IO) {
+            engine.runtimeReportStore.clearAllReports()
+            _runtimeCompatibilityReports.value = emptyList()
+        }
+    }
+
+    fun refreshAfterGameProcessExit(
+        crashGameId: String? = null,
+        crashMessage: String? = null,
+        crashTrace: String? = null,
+        resultCode: Int = Activity.RESULT_OK
+    ) {
+        viewModelScope.launch {
+            val activeGameSnapshot = _activeGame.value
+            val exitInfo = withContext(Dispatchers.IO) {
+                val staleMarker = engine.runtimeReportStore.readActiveSessionMarker()
+                val gid = crashGameId?.takeIf { it.isNotBlank() }
+                    ?: staleMarker?.gameId
+                    ?: activeGameSnapshot?.id.orEmpty()
+                val title = activeGameSnapshot?.title
+                    ?: staleMarker?.gameTitle
+                    ?: gid.ifBlank { "Java Game" }
+                val abnormal = !crashMessage.isNullOrBlank() ||
+                    resultCode == Activity.RESULT_CANCELED ||
+                    staleMarker != null
+
+                if (staleMarker != null) {
+                    engine.runtimeReportStore.clearActiveSessionMarker()
+                    if (crashMessage.isNullOrBlank()) {
+                        engine.crashReportManager.recordCrash(
+                            gameId = gid.ifBlank { "game" },
+                            gameTitle = title,
+                            stage = staleMarker.lastStage.ifBlank { "GAME_PROCESS" },
+                            errorType = "IsolatedProcessCrash",
+                            message = "توقفت عملية اللعبة المعزولة بشكل مفاجئ في المرحلة ${staleMarker.lastStage}",
+                            missingApis = emptyList(),
+                            throwable = null
+                        )
+                        val prevReport = engine.runtimeReportStore.getReport(gid)
+                        engine.runtimeReportStore.saveReport(
+                            GameRuntimeCompatibilityReport(
+                                gameId = gid.ifBlank { "game" },
+                                gameTitle = title,
+                                status = RuntimeCompatibilityStatus.FAILED,
+                                missingApis = prevReport?.missingApis.orEmpty(),
+                                lastClassMethod = crashTrace?.takeIf { it.isNotBlank() }
+                                    ?: staleMarker.lastClassMethod.takeIf { it.isNotBlank() }
+                                    ?: prevReport?.lastClassMethod.orEmpty(),
+                                errorMessage = "توقفت عملية اللعبة المعزولة بشكل مفاجئ",
+                                maxFps = prevReport?.maxFps ?: 0,
+                                firstFrameMs = prevReport?.firstFrameMs ?: 0L,
+                                dexCached = prevReport?.dexCached ?: false,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                engine.crashReportManager.refreshReports()
+                DiagnosticsLogger.refreshMemoryMetrics()
+                val reports = engine.runtimeReportStore.loadAllReports()
+                val matchedReport = reports.firstOrNull { it.gameId == gid }
+                val resolvedTrace = crashTrace?.takeIf { it.isNotBlank() }
+                    ?: staleMarker?.lastClassMethod?.takeIf { it.isNotBlank() }
+                    ?: matchedReport?.lastClassMethod?.takeIf { it.isNotBlank() }
+                    ?: ""
+                val logTail = if (gid.isNotBlank()) {
+                    val lf = J2meRuntimeHost.getGameLogFileFor(app.filesDir, gid)
+                    if (lf.exists()) runCatching { lf.readText().takeLast(6000) }.getOrDefault("") else ""
+                } else ""
+                val latestCrashStack = engine.crashReportManager.reports.value
+                    .firstOrNull { it.gameId == gid }
+                    ?.stackTrace
+                    .orEmpty()
+                Triple(
+                    reports,
+                    Triple(gid, title, abnormal),
+                    Triple(resolvedTrace, logTail, latestCrashStack)
+                )
+            }
+
+            val reports = exitInfo.first
+            val (gid, title, abnormal) = exitInfo.second
+            val (resolvedTrace, logTail, latestCrashStack) = exitInfo.third
+            _runtimeCompatibilityReports.value = reports
+
+            if (gid.isNotBlank()) {
+                setGameStatus(gid, if (abnormal) GameLibraryStatus.FAILED else GameLibraryStatus.READY)
+            }
+            _activeGame.value = null
+
+            if (abnormal) {
+                val ar = settings.value.language == AppLanguage.AR
+                val msg = crashMessage?.takeIf { it.isNotBlank() }
+                    ?: if (ar) "توقفت جلسة اللعبة المعزولة بشكل مفاجئ بدون إغلاق التطبيق الرئيسي."
+                    else "Isolated game process terminated unexpectedly; main app remains active."
+                val fullLog = buildString {
+                    appendLine("=== JAVA EMULATOR PRO - ISOLATED PROCESS REPORT ===")
+                    appendLine("Game: $title ($gid)")
+                    appendLine("Last Class/Method: ${resolvedTrace.ifBlank { "Unknown" }}")
+                    appendLine("Error: $msg")
+                    if (latestCrashStack.isNotBlank()) {
+                        appendLine("--- Stack Trace ---")
+                        appendLine(latestCrashStack)
+                    }
+                    if (logTail.isNotBlank()) {
+                        appendLine("--- Game Log Tail ---")
+                        appendLine(logTail)
+                    }
+                }
+                _processCrashAlert.value = ProcessCrashAlert(
+                    gameId = gid,
+                    gameTitle = title,
+                    message = msg,
+                    lastClassMethod = resolvedTrace.ifBlank { if (ar) "غير محدد" else "Unknown" },
+                    logText = fullLog
+                )
+            }
+        }
+    }
+
+    fun listGameLogFiles(): List<File> {
+        val dir = File(app.filesDir, "game_logs")
+        if (!dir.exists()) return emptyList()
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".log") }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+    }
+
     fun retryWithProfile(profile: CompatibilityProfile) {
         val game = _activeGame.value ?: return
         autoTryJob?.cancel()
@@ -670,6 +942,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshDiagnosticsSnapshot() {
         DiagnosticsLogger.refreshMemoryMetrics()
         gamepadManager.refreshConnectedDevices()
+        engine.crashReportManager.refreshReports()
+        refreshRuntimeCompatibilityReports()
     }
 
     fun runGraphicsSelfTest() {
@@ -772,25 +1046,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "$se / $nokia"
         }
 
-        check("class_parser", "محلل فئات Java Bytecode", "Java ClassFile Parser") {
+        check("class_parser", "محلل فئات ASM وإعادة الكتابة", "ASM Scanner & Rewriter") {
             val bytes = app.assets.open("games/snake_neon.jar").use { it.readBytes() }
             val parsed = JarPackageParser.parseJarBytes(bytes)
             val mainCls = parsed.manifest.mainClass!!
-            val cf = ClassFile.parse(parsed.classes[mainCls]!!)
-            require(cf.thisClass == mainCls && cf.findMethod("startApp", "()V") != null) { "Missing startApp" }
-            "Decoded ${cf.thisClass} (${cf.methods.size} methods)"
+            val raw = parsed.classes[mainCls]!!
+            val scanned = ClassMetadataScanner.scan(raw) ?: error("Scan failed")
+            val rewritten = AsmClassRewriter.rewrite(raw)
+            require(scanned.thisClass == mainCls && scanned.hasStartApp && rewritten.size > 16) {
+                "Unexpected ASM scan/rewrite output"
+            }
+            "ASM9 scanned ${scanned.thisClass} (${scanned.methodCount} methods)"
         }
 
-        check("vm_monitors", "تزامن الخيوط والمراقبات (Monitors)", "VM Monitor Lock & Condition") {
-            val obj = VmObject("java/lang/Object")
-            obj.monitorLock.lock()
-            try {
-                require(obj.monitorLock.isHeldByCurrentThread) { "Lock not acquired" }
-            } finally {
-                obj.monitorLock.unlock()
-            }
-            require(!obj.monitorLock.isHeldByCurrentThread) { "Lock not released" }
-            "ReentrantLock + Condition verified"
+        check("dex_compiler", "مترجم Dalvik DX إلى DEX", "Dalvik-DX DEX Compiler") {
+            val bytes = app.assets.open("games/snake_neon.jar").use { it.readBytes() }
+            val parsed = JarPackageParser.parseJarBytes(bytes)
+            val tmpFilesDir = File(app.cacheDir, "selftest_dex").apply { deleteRecursively(); mkdirs() }
+            val res = JarToDexConverter.convertClassMapToDex(
+                classMap = parsed.classes,
+                gameId = "selftest_snake",
+                fingerprint = "test",
+                filesDir = tmpFilesDir
+            )
+            val dex = res.dexFiles.firstOrNull() ?: error("No DEX generated")
+            val header = dex.inputStream().use { ByteArray(4).also { b -> it.read(b) } }
+            val magicOk = header[0] == 'd'.code.toByte() && header[1] == 'e'.code.toByte() && header[2] == 'x'.code.toByte()
+            val readOnlyOk = !dex.canWrite()
+            tmpFilesDir.deleteRecursively()
+            require(magicOk && readOnlyOk) { "Invalid DEX magic or writable DEX" }
+            "DEX compiled (${res.classCount} classes in ${res.elapsedMs} ms, read-only)"
         }
 
         check("jar_index_cache", "ذاكرة الفهرسة السريعة للـ JAR", "JAR Fast Index Cache") {

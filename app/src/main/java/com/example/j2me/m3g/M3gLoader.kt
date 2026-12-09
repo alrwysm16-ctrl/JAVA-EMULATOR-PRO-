@@ -1,7 +1,7 @@
 package com.example.j2me.m3g
 
 import android.graphics.BitmapFactory
-import com.example.j2me.midp.MidpImage
+import javax.microedition.lcdui.Image
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -33,7 +33,7 @@ object M3gLoader {
             // M3G spec also permits Loader.load on PNG / JPEG images
             val bmp = BitmapFactory.decodeByteArray(slice, 0, slice.size)
             if (bmp != null) {
-                return listOf(M3gImage2D(M3gConstants.RGBA, MidpImage(bmp, false)))
+                return listOf(M3gImage2D(M3gConstants.RGBA, Image(bmp, false)))
             }
             return emptyList()
         }

@@ -13,7 +13,7 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import com.example.j2me.engine.DiagnosticLogLevel
 import com.example.j2me.engine.DiagnosticsLogger
-import com.example.j2me.midp.MidpGraphics
+import javax.microedition.lcdui.Graphics
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -30,7 +30,7 @@ import kotlin.math.*
  */
 class M3gGraphics3D {
 
-    private var targetGraphics: MidpGraphics? = null
+    private var targetGraphics: Graphics? = null
     private var targetImage2D: M3gImage2D? = null
     private var viewportX: Int = 0
     private var viewportY: Int = 0
@@ -102,13 +102,13 @@ class M3gGraphics3D {
         depthBufferEnabled = depthBuffer
         if (hintsFlags != 0) hints = hintsFlags
         when (target) {
-            is MidpGraphics -> {
+            is Graphics -> {
                 targetGraphics = target
                 targetImage2D = null
                 viewportX = target.clipX.coerceAtLeast(0)
                 viewportY = target.clipY.coerceAtLeast(0)
-                viewportW = target.clipW.coerceAtLeast(1)
-                viewportH = target.clipH.coerceAtLeast(1)
+                viewportW = target.clipWidth.coerceAtLeast(1)
+                viewportH = target.clipHeight.coerceAtLeast(1)
                 glBackend.beginFrame(viewportW, viewportH, target.bitmap, depthBufferEnabled)
             }
             is M3gImage2D -> {

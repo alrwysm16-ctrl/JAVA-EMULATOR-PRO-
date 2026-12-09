@@ -1,9 +1,9 @@
 package com.example.j2me.engine
 
+import com.example.j2me.dex.ClassMetadataScanner
 import com.example.j2me.parser.J2meManifestInfo
 import com.example.j2me.parser.JarCompatibilityReport
 import com.example.j2me.parser.JarPackageParser
-import com.example.j2me.vm.ClassFile
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -299,11 +299,11 @@ class JarArchiveSource private constructor(
                     bytes[3] == 0xBE.toByte()
                 ) {
                     validClassEntries[internalName] = entry
-                    val cf = runCatching { ClassFile.parse(bytes) }.getOrNull()
+                    val cf = ClassMetadataScanner.scan(bytes)
                     if (cf != null) {
                         classHeaders[internalName] = ClassHeaderSummary(
                             superClass = cf.superClass,
-                            hasStartApp = cf.findMethod("startApp", "()V") != null
+                            hasStartApp = cf.hasStartApp
                         )
                         allRefs.addAll(cf.referencedClasses)
                     }

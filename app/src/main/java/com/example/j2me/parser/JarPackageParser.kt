@@ -1,6 +1,7 @@
 package com.example.j2me.parser
 
-import com.example.j2me.vm.ClassFile
+import com.example.j2me.dex.ClassMetadataScanner
+import com.example.j2me.dex.ScannedClassMetadata
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -300,9 +301,9 @@ object JarPackageParser {
         if (manifestMain != null && classes.containsKey(manifestMain)) return manifestMain
 
         // Parse class headers once to support multi-hop MIDlet subclass discovery
-        val parsedClasses = LinkedHashMap<String, ClassFile>(classes.size)
+        val parsedClasses = LinkedHashMap<String, ScannedClassMetadata>(classes.size)
         for ((name, bytes) in classes) {
-            runCatching { ClassFile.parse(bytes) }.getOrNull()?.let { parsedClasses[name] = it }
+            ClassMetadataScanner.scan(bytes)?.let { parsedClasses[name] = it }
         }
 
         fun inheritsFrom(startName: String, targetSuper: String): Boolean {
@@ -322,7 +323,7 @@ object JarPackageParser {
         }
         // Fallback: any class declaring startApp()V
         for ((name, cf) in parsedClasses) {
-            if (cf.findMethod("startApp", "()V") != null) return name
+            if (cf.hasStartApp) return name
         }
         // Fallback: any Canvas / FullCanvas subclass
         for (name in parsedClasses.keys) {
@@ -344,7 +345,7 @@ object JarPackageParser {
     ): JarCompatibilityReport {
         val allRefs = linkedSetOf<String>()
         for ((_, bytes) in classes) {
-            val cf = runCatching { ClassFile.parse(bytes) }.getOrNull() ?: continue
+            val cf = ClassMetadataScanner.scan(bytes) ?: continue
             allRefs.addAll(cf.referencedClasses)
         }
         return analyzeCompatibilityFromRefs(

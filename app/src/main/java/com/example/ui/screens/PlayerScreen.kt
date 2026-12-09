@@ -844,6 +844,7 @@ private fun J2meDisplayViewport(
     ) {
         when (session) {
             is EmulatorSessionState.Loading -> {
+                val activeProgress = (session.progressOverride ?: session.phase.progress.coerceAtLeast(session.stage.progress)).coerceIn(0f, 1f)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(20.dp)
@@ -860,15 +861,24 @@ private fun J2meDisplayViewport(
                         Spacer(Modifier.height(6.dp))
                     }
                     Text(
-                        text = autoTryStatus ?: if (strings.isArabic) session.phase.labelAr else session.phase.labelEn,
+                        text = autoTryStatus ?: session.detailText.ifBlank {
+                            if (strings.isArabic) session.phase.labelAr else session.phase.labelEn
+                        },
                         color = CyberCyan,
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(
-                        progress = { session.phase.progress.coerceAtLeast(session.stage.progress) },
+                        progress = { activeProgress },
                         modifier = Modifier.fillMaxWidth(0.72f),
                         color = CyberCyan
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "${(activeProgress * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = Color(0xFF94A3B8)
                     )
                     Spacer(Modifier.height(14.dp))
                     OutlinedButton(

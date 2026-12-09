@@ -722,9 +722,9 @@ fun AboutScreen(
                 NeonCard {
                     Text(
                         text = if (strings.isArabic)
-                            "يعمل المحاكي عبر بيئة Java ME معزولة (Sandboxed Bytecode VM) لتشغيل ملفات JAR و JAD محلياً على جهازك دون رفع ملفاتك أو تنفيذ أي كود خارج بيئة المحاكاة. جميع الألعاب المدمجة هي إصدارات Homebrew مجانية، ولا ينسب التطبيق حقوق أي لعبة تجارية لنفسه ولا يدعي شراكة مع شركات الألعاب."
+                            "يعمل المحاكي عبر محرك ART / DEX معزول في عملية مستقلة لتحويل وتشغيل حزم JAR و JAD محلياً على جهازك بسرعة أصلية دون رفع ملفاتك. جميع الألعاب المدمجة هي إصدارات Homebrew مجانية، ولا ينسب التطبيق حقوق أي لعبة تجارية لنفسه."
                         else
-                            "The emulator runs J2ME JAR/JAD packages inside an isolated sandboxed bytecode VM locally on your device. Built-in titles are original Homebrew editions; no commercial game rights or company affiliations are claimed.",
+                            "The emulator compiles J2ME JAR/JAD packages to DEX and executes them natively inside an isolated Android Runtime (:game) process locally on your device. Built-in titles are original Homebrew editions; no commercial game rights are claimed.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(10.dp))
@@ -736,6 +736,33 @@ fun AboutScreen(
                             Text(strings.termsOfUse, maxLines = 1)
                         }
                     }
+                }
+            }
+
+            item {
+                NeonCard(accentColor = CyberCyan, modifier = Modifier.testTag("about_opensource_card")) {
+                    Text(
+                        text = if (strings.isArabic) "التراخيص والمشاريع مفتوحة المصدر" else "Open-Source Licenses & Attribution",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = CyberCyan
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "• J2ME-Loader Architecture — Apache License 2.0",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "• OW2 ASM Bytecode Framework (org.ow2.asm) — BSD 3-Clause License",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "• Android Dalvik DX Compiler (dalvik-dx) — Apache License 2.0",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
 

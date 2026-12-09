@@ -14,9 +14,27 @@
 
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# Keep J2ME bytecode VM, MIDP runtime, M3G, MascotCapsule & Engine state
+# Keep J2ME ART Engine, DEX pipeline, M3G, MascotCapsule & Runtime Host
 -keep class com.example.j2me.** { *; }
 -keepclassmembers class com.example.j2me.** { *; }
+
+# Keep Public Java J2ME & Vendor API packages exposed to DexClassLoader
+-keep class javax.microedition.** { *; }
+-keepclassmembers class javax.microedition.** { *; }
+-keep class javax.bluetooth.** { *; }
+-keepclassmembers class javax.bluetooth.** { *; }
+-keep class com.mascotcapsule.** { *; }
+-keepclassmembers class com.mascotcapsule.** { *; }
+-keep class com.nokia.** { *; }
+-keepclassmembers class com.nokia.** { *; }
+-keep class com.siemens.** { *; }
+-keepclassmembers class com.siemens.** { *; }
+-keep class com.samsung.** { *; }
+-keepclassmembers class com.samsung.** { *; }
+-keep class com.sonyericsson.** { *; }
+-keepclassmembers class com.sonyericsson.** { *; }
+-keep class com.motorola.** { *; }
+-keepclassmembers class com.motorola.** { *; }
 
 # Keep Room entities, DAOs, and persisted configuration models
 -keep class com.example.data.** { *; }
@@ -24,4 +42,7 @@
 
 # Keep Gamepad controller manager and JNI/reflective bridges
 -keep class com.example.gamepad.** { *; }
+
 -dontwarn com.example.j2me.**
+-dontwarn org.objectweb.asm.**
+-dontwarn com.android.dx.**

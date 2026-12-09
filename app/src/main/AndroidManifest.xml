@@ -53,6 +53,15 @@
                 <data android:pathPattern=".*\\.JAD" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ui.GamePlayerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:process=":game"
+            android:theme="@style/Theme.MyApplication"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 
 </manifest>

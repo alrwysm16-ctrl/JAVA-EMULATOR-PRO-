@@ -4,11 +4,13 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import com.example.j2me.dex.JarToDexConverter
 import com.example.j2me.engine.CompatibilityProfile
 import com.example.j2me.engine.GraphicsQuality
 import com.example.j2me.engine.JarArchiveSource
 import com.example.j2me.engine.JarIndexCache
 import com.example.j2me.parser.JarPackageParser
+import com.example.j2me.runtime.J2meRuntimeHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -87,6 +89,8 @@ class EmulatorRepository(
         g.coverImagePath?.let { File(it).delete() }
         File(context.filesDir, "rms/$id").deleteRecursively()
         JarIndexCache(context.filesDir).invalidate(id)
+        JarToDexConverter.invalidateGameDex(context.filesDir, id)
+        runCatching { J2meRuntimeHost.getGameLogFileFor(context.filesDir, id).delete() }
         profileDao.deleteByGameId(id)
         gameDao.deleteById(id)
     }
@@ -218,6 +222,14 @@ class EmulatorRepository(
             )
             val manifest = archive.manifest
             val iconBytes = archive.iconBytes
+            runCatching {
+                JarToDexConverter.convertArchiveToDex(
+                    archive = archive,
+                    gameId = id,
+                    filesDir = context.filesDir,
+                    forceRebuild = true
+                )
+            }
             archive.close()
 
             var jadPath: String? = null
@@ -337,6 +349,14 @@ class EmulatorRepository(
             )
             val manifest = archive.manifest
             val iconBytes = archive.iconBytes
+            runCatching {
+                JarToDexConverter.convertArchiveToDex(
+                    archive = archive,
+                    gameId = gameId,
+                    filesDir = context.filesDir,
+                    forceRebuild = true
+                )
+            }
             archive.close()
 
             var coverPath = existing.coverImagePath
@@ -374,6 +394,8 @@ class EmulatorRepository(
         File(context.filesDir, "rms").deleteRecursively()
         File(context.filesDir, "savestates").deleteRecursively()
         File(context.filesDir, "jar_cache").deleteRecursively()
+        JarToDexConverter.clearAllCachedDex(context.filesDir)
+        File(context.filesDir, "game_logs").deleteRecursively()
     }
 
     suspend fun exportFullBackupJson(): String = withContext(Dispatchers.IO) {

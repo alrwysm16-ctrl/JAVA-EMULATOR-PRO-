@@ -1,7 +1,7 @@
 package com.example.j2me.m3g
 
 import android.graphics.Bitmap
-import com.example.j2me.midp.MidpImage
+import javax.microedition.lcdui.Image
 import kotlin.math.*
 
 /**
@@ -298,6 +298,8 @@ class M3gTransform {
         out[2] = m[8] * x + m[9] * y + m[10] * z + m[11]
         out[3] = m[12] * x + m[13] * y + m[14] * z + m[15]
     }
+
+    fun transformPoints(vectors: FloatArray) = transformVectors(vectors)
 
     fun toColumnMajor(dst: FloatArray = FloatArray(16)): FloatArray {
         for (r in 0 until 4) {
@@ -708,6 +710,10 @@ open class M3gGroup : M3gNode() {
         }
     }
 
+    fun getChildCount(): Int = children.size
+
+    fun getChild(index: Int): M3gNode = children[index]
+
     override fun animateChildren(time: Int): Int {
         var minVal = Int.MAX_VALUE
         for (c in children) {
@@ -797,6 +803,16 @@ class M3gCamera : M3gNode() {
         return projectionType
     }
 
+    fun getProjectionParams(params: FloatArray?): Int {
+        if (params != null && params.size >= 4) {
+            params[0] = fovy
+            params[1] = aspectRatio
+            params[2] = nearClip
+            params[3] = farClip
+        }
+        return projectionType
+    }
+
     override fun applyAnimatedValue(property: Int, values: FloatArray) {
         when (property) {
             M3gConstants.ANIM_FIELD_OF_VIEW -> fovy = values[0].coerceIn(1f, 179f)
@@ -874,7 +890,7 @@ class M3gImage2D : M3gObject3D {
         }
     }
 
-    constructor(format: Int, lcduiImage: MidpImage) {
+    constructor(format: Int, lcduiImage: Image) {
         this.format = format
         this.width = lcduiImage.width.coerceAtLeast(1)
         this.height = lcduiImage.height.coerceAtLeast(1)

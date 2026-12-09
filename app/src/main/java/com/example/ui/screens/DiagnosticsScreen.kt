@@ -1,10 +1,15 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -14,15 +19,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import java.io.File
 import com.example.gamepad.GamepadLiveState
 import com.example.j2me.engine.CrashReport
 import com.example.j2me.engine.DiagnosticLogEntry
 import com.example.j2me.engine.DiagnosticLogLevel
+import com.example.j2me.engine.GameRuntimeCompatibilityReport
 import com.example.j2me.engine.GraphicsSurfaceProbeResult
+import com.example.j2me.engine.RuntimeCompatibilityStatus
 import com.example.j2me.engine.RuntimeDiagnosticsSnapshot
 import com.example.ui.AppStrings
 import com.example.ui.SelfTestResultItem
@@ -57,13 +66,25 @@ fun DiagnosticsScreen(
     onRunGraphicsTest: () -> Unit = {},
     onBuildReportText: () -> String = { "" },
     onExportReport: () -> Unit = {},
-    onNotify: (String) -> Unit = {}
+    onNotify: (String) -> Unit = {},
+    initialGameId: String? = null,
+    gameLogFiles: List<File> = emptyList(),
+    runtimeReports: List<GameRuntimeCompatibilityReport> = emptyList(),
+    onClearRuntimeReports: () -> Unit = {}
 ) {
     val ar = strings.isArabic
     val formatter = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM) }
     var expandedCrashId by remember(crashReports.firstOrNull()?.id) {
         mutableStateOf(crashReports.firstOrNull()?.id)
     }
+    var selectedLogFileName by remember(initialGameId, gameLogFiles) {
+        val target = initialGameId?.takeIf { it.isNotBlank() }?.let { gid ->
+            val safe = gid.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            gameLogFiles.firstOrNull { it.nameWithoutExtension == safe || it.nameWithoutExtension.contains(gid) }?.name
+        }
+        mutableStateOf(target ?: gameLogFiles.firstOrNull()?.name)
+    }
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
     LaunchedEffect(Unit) {
@@ -213,8 +234,8 @@ fun DiagnosticsScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (ar) "اختبار فعلي لتهيئة الشاشة، OpenGL/EGL، VM، M3G، JAD، RMS والذاكرة"
-                            else "Live probes for Graphics Surface, OpenGL/EGL, VM, M3G, JAD, RMS, and memory",
+                            text = if (ar) "اختبار فعلي لتهيئة الشاشة، OpenGL/EGL، مترجم ASM/DEX، M3G، JAD، RMS والذاكرة"
+                            else "Live probes for Graphics Surface, OpenGL/EGL, ASM/DEX, M3G, JAD, RMS, and memory",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -327,6 +348,131 @@ fun DiagnosticsScreen(
                 }
             }
 
+            // 3.5. Per-Game Runtime Compatibility Reports ("تعمل" / "تعمل جزئياً" / "فشلت")
+            item {
+                NeonCard(
+                    accentColor = NeonEmerald,
+                    modifier = Modifier.testTag("diagnostics_runtime_compat_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (ar) "تقارير التوافق بعد التشغيل (${runtimeReports.size})"
+                            else "Runtime Compatibility Reports (${runtimeReports.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NeonEmerald,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (runtimeReports.isNotEmpty()) {
+                            TextButton(
+                                onClick = onClearRuntimeReports,
+                                modifier = Modifier.testTag("diagnostics_clear_compat_btn")
+                            ) {
+                                Text(if (ar) "مسح" else "Clear", color = CoralAlert)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (runtimeReports.isEmpty()) {
+                        Text(
+                            text = if (ar) "لم يتم تسجيل أي تشغيل فعلي بعد. ستظهر هنا حالة كل لعبة والواجهات الناقصة فور تشغيلها."
+                            else "No runtime sessions recorded yet. Game execution status and missing APIs appear here after launch.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            runtimeReports.forEach { rep ->
+                                val statusColor = when (rep.status) {
+                                    RuntimeCompatibilityStatus.WORKING -> NeonEmerald
+                                    RuntimeCompatibilityStatus.PARTIAL -> RetroGold
+                                    RuntimeCompatibilityStatus.FAILED -> CoralAlert
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0x6606030D), RoundedCornerShape(10.dp))
+                                        .padding(10.dp)
+                                        .testTag("runtime_report_${rep.gameId}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = rep.gameTitle,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        AssistBadge(
+                                            text = if (ar) rep.status.labelAr else rep.status.labelEn,
+                                            color = statusColor
+                                        )
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    val metrics = buildList {
+                                        if (rep.maxFps > 0) add("${rep.maxFps} FPS")
+                                        if (rep.firstFrameMs > 0L) add("${rep.firstFrameMs}ms")
+                                        add(if (rep.dexCached) "DEX Cached" else "DEX Compiled")
+                                    }.joinToString(" • ")
+                                    Text(
+                                        text = metrics,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = CyberCyan
+                                    )
+                                    if (rep.lastClassMethod.isNotBlank()) {
+                                        Text(
+                                            text = "${if (ar) "آخر استدعاء:" else "Last Trace:"} ${rep.lastClassMethod}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (rep.errorMessage.isNotBlank()) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = rep.errorMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CoralAlert
+                                        )
+                                    }
+                                    if (rep.missingApis.isNotEmpty()) {
+                                        Spacer(Modifier.height(6.dp))
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            rep.missingApis.forEach { api ->
+                                                AssistBadge(text = api, color = RetroGold)
+                                            }
+                                        }
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(rep.formatSummaryText(ar)))
+                                            onNotify(if (ar) "تم نسخ تقرير توافق اللعبة" else "Copied game compatibility report")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("copy_compat_${rep.gameId}")
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (ar) "نسخ التقرير" else "Copy Report", maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 4. Crash Reports Header
             item {
                 Row(
@@ -414,6 +560,95 @@ fun DiagnosticsScreen(
                                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(if (ar) "نسخ السجل" else "Copy Trace", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4.5. Per-Game ART Runtime Log Files
+            item {
+                NeonCard(accentColor = CyberCyan, modifier = Modifier.testTag("diagnostics_game_logs_card")) {
+                    Text(
+                        text = if (ar) "سجلات تشغيل الألعاب (${gameLogFiles.size})" else "Per-Game Logs (${gameLogFiles.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CyberCyan,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    if (gameLogFiles.isEmpty()) {
+                        Text(
+                            text = if (ar) "لا توجد سجلات ألعاب محفوظة بعد. شغّل أي لعبة لعرض سجلها الكامل هنا."
+                            else "No per-game log files recorded yet. Launch a game to inspect its execution log here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            gameLogFiles.forEach { f ->
+                                FilterChip(
+                                    selected = selectedLogFileName == f.name,
+                                    onClick = { selectedLogFileName = f.name },
+                                    label = { Text(f.nameWithoutExtension, maxLines = 1) }
+                                )
+                            }
+                        }
+                        val activeFile = gameLogFiles.firstOrNull { it.name == selectedLogFileName } ?: gameLogFiles.first()
+                        val logText = remember(activeFile.absolutePath, activeFile.lastModified()) {
+                            runCatching { activeFile.readText().takeLast(8000) }.getOrDefault("")
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 90.dp, max = 220.dp)
+                                .background(Color(0x8806030D), RoundedCornerShape(10.dp))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = logText.ifBlank { if (ar) "(السجل فارغ)" else "(Empty log)" },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = Color(0xFFE2E8F0),
+                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (logText.isNotBlank()) {
+                                        clipboard.setText(AnnotatedString(logText))
+                                        onNotify(if (ar) "تم نسخ سجل اللعبة" else "Copied game log")
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).testTag("diagnostics_copy_game_log_btn")
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (ar) "نسخ السجل" else "Copy Log", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (logText.isNotBlank()) {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "JAVA EMULATOR PRO - ${activeFile.name}")
+                                            putExtra(Intent.EXTRA_TEXT, logText)
+                                        }
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(share, "Share Log"))
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).testTag("diagnostics_share_game_log_btn")
+                            ) {
+                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (ar) "مشاركة" else "Share", maxLines = 1)
                             }
                         }
                     }

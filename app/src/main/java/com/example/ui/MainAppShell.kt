@@ -23,9 +23,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
@@ -46,8 +48,12 @@ import com.example.ui.components.NeonBackground
 import com.example.ui.components.TelegramWelcomeDialog
 import com.example.ui.screens.*
 import com.example.ui.theme.CardBorderPurple
+import com.example.ui.theme.CoralAlert
+import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.ElectricLavender
 import com.example.ui.theme.JavaEmulatorProTheme
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.RetroGold
 import kotlinx.coroutines.launch
 
@@ -87,7 +93,10 @@ fun MainAppShell(
     val graphicsTestResult by viewModel.graphicsTestResult.collectAsStateWithLifecycle()
     val isRunningGraphicsTest by viewModel.isRunningGraphicsTest.collectAsStateWithLifecycle()
     val gameStatuses by viewModel.gameStatuses.collectAsStateWithLifecycle()
+    val runtimeCompatibilityReports by viewModel.runtimeCompatibilityReports.collectAsStateWithLifecycle()
+    val processCrashAlert by viewModel.processCrashAlert.collectAsStateWithLifecycle()
 
+    val clipboard = LocalClipboardManager.current
     val isArabic = settings.language == AppLanguage.AR
     val strings = remember(settings.language) { AppStrings.forLanguage(settings.language) }
     val layoutDir = if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -109,12 +118,37 @@ fun MainAppShell(
     var infoGame by remember { mutableStateOf<GameEntity?>(null) }
     var coverTargetGameId by remember { mutableStateOf<String?>(null) }
     var reimportTargetGameId by remember { mutableStateOf<String?>(null) }
+    var logsRefreshTick by remember { mutableIntStateOf(0) }
+
+    val playerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val data = res.data
+        val openLogsGameId = data?.getStringExtra(GamePlayerActivity.RESULT_EXTRA_OPEN_LOGS_GAME_ID)
+        val crashGameId = data?.getStringExtra(GamePlayerActivity.RESULT_EXTRA_CRASH_GAME_ID)
+        val crashMsg = data?.getStringExtra(GamePlayerActivity.RESULT_EXTRA_CRASH_MESSAGE)
+        val crashTrace = data?.getStringExtra(GamePlayerActivity.RESULT_EXTRA_CRASH_TRACE)
+        logsRefreshTick++
+        viewModel.refreshAfterGameProcessExit(
+            crashGameId = crashGameId,
+            crashMessage = crashMsg,
+            crashTrace = crashTrace,
+            resultCode = res.resultCode
+        )
+        if (!openLogsGameId.isNullOrBlank()) {
+            navController.navigate("diagnostics?gameId=${Uri.encode(openLogsGameId)}") {
+                launchSingleTop = true
+            }
+        }
+    }
 
     LaunchedEffect(initialIncomingUri) {
         if (initialIncomingUri != null) {
             viewModel.importJarUri(initialIncomingUri) { game ->
-                viewModel.launchGame(game)
-                navController.navigate("player")
+                scope.launch {
+                    val intent = viewModel.prepareGamePlayerIntent(game)
+                    if (intent != null) playerLauncher.launch(intent)
+                }
             }
         }
     }
@@ -175,8 +209,12 @@ fun MainAppShell(
     }
 
     fun playAndOpenPlayer(game: GameEntity) {
-        viewModel.launchGame(game)
-        navController.navigate("player") { launchSingleTop = true }
+        scope.launch {
+            val intent = viewModel.prepareGamePlayerIntent(game)
+            if (intent != null) {
+                playerLauncher.launch(intent)
+            }
+        }
     }
 
     val drawerItems = remember(strings) {
@@ -191,7 +229,7 @@ fun MainAppShell(
             DrawerNavItem("history", strings.playHistory, Icons.Filled.History),
             DrawerNavItem("file_manager", strings.fileManager, Icons.Filled.Storage),
             DrawerNavItem("compatibility_checker", strings.compatibilityChecker, Icons.Filled.VerifiedUser),
-            DrawerNavItem("diagnostics", strings.diagnostics, Icons.Filled.MonitorHeart),
+            DrawerNavItem("diagnostics?gameId=", strings.diagnostics, Icons.Filled.MonitorHeart),
             DrawerNavItem("settings", strings.emulatorSettings, Icons.Filled.Settings),
             DrawerNavItem("gamepad_settings", strings.gamepadSettings, Icons.Filled.Gamepad),
             DrawerNavItem("customize_controls?profile=global", strings.customizeControls, Icons.Filled.Tune),
@@ -525,7 +563,17 @@ fun MainAppShell(
                                             )
                                         }
 
-                                        composable("diagnostics") {
+                                        composable(
+                                            route = "diagnostics?gameId={gameId}",
+                                            arguments = listOf(navArgument("gameId") {
+                                                type = NavType.StringType
+                                                defaultValue = ""
+                                            })
+                                        ) { entry ->
+                                            val gidArg = entry.arguments?.getString("gameId")?.takeIf { it.isNotBlank() }
+                                            val logFiles = remember(logsRefreshTick, crashReports.size) {
+                                                viewModel.listGameLogFiles()
+                                            }
                                             DiagnosticsScreen(
                                                 strings = strings,
                                                 snapshot = diagnosticsSnapshot,
@@ -535,7 +583,10 @@ fun MainAppShell(
                                                 selfTestResults = selfTestResults,
                                                 isRunningSelfTests = isRunningSelfTests,
                                                 onBack = { navController.popBackStack() },
-                                                onRefresh = viewModel::refreshDiagnosticsSnapshot,
+                                                onRefresh = {
+                                                    logsRefreshTick++
+                                                    viewModel.refreshDiagnosticsSnapshot()
+                                                },
                                                 onRunSelfTests = viewModel::runSelfTests,
                                                 onDeleteCrashReport = viewModel::deleteCrashReport,
                                                 onClearCrashReports = viewModel::clearCrashReports,
@@ -547,7 +598,11 @@ fun MainAppShell(
                                                 onExportReport = {
                                                     exportDiagnosticsLauncher.launch("java_emulator_pro_diagnostics.txt")
                                                 },
-                                                onNotify = viewModel::showMessage
+                                                onNotify = viewModel::showMessage,
+                                                initialGameId = gidArg,
+                                                gameLogFiles = logFiles,
+                                                runtimeReports = runtimeCompatibilityReports,
+                                                onClearRuntimeReports = viewModel::clearRuntimeCompatibilityReports
                                             )
                                         }
 
@@ -648,7 +703,7 @@ fun MainAppShell(
                                                 onOpenCustomizeControls = { gid ->
                                                     navigateTo("customize_controls?profile=$gid")
                                                 },
-                                                onOpenLogs = { navigateTo("diagnostics") }
+                                                onOpenLogs = { navigateTo("diagnostics?gameId=") }
                                             )
                                         }
                                     }
@@ -686,6 +741,100 @@ fun MainAppShell(
                         viewModel.openExternalUrl("https://t.me/qweqwe2019bot2bot")
                     },
                     onLater = { viewModel.dismissWelcomeDialog() }
+                )
+            }
+
+            processCrashAlert?.let { alert ->
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissProcessCrashAlert,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    textContentColor = MaterialTheme.colorScheme.onSurface,
+                    icon = {
+                        Icon(
+                            Icons.Filled.ReportProblem,
+                            contentDescription = null,
+                            tint = CoralAlert
+                        )
+                    },
+                    title = {
+                        Text(
+                            text = if (isArabic) "توقفت جلسة اللعبة بأمان" else "Game Session Stopped Safely",
+                            fontWeight = FontWeight.Bold,
+                            color = CoralAlert
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = alert.gameTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = alert.message,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x6606030D))
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "آخر كلاس ودالة:" else "Last Class & Method:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = RetroGold,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = alert.lastClassMethod,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = CyberCyan,
+                                    modifier = Modifier.testTag("crash_alert_trace")
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(alert.logText))
+                                        viewModel.showMessage(
+                                            if (isArabic) "تم نسخ السجل الكامل للخطأ" else "Copied full crash log"
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).testTag("crash_alert_copy_btn")
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isArabic) "نسخ السجل" else "Copy Log", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val gid = alert.gameId
+                                        viewModel.dismissProcessCrashAlert()
+                                        navigateTo("diagnostics?gameId=${Uri.encode(gid)}")
+                                    },
+                                    modifier = Modifier.weight(1f).testTag("crash_alert_diag_btn")
+                                ) {
+                                    Text(if (isArabic) "التشخيص" else "Diagnostics", maxLines = 1)
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = viewModel::dismissProcessCrashAlert,
+                            modifier = Modifier.testTag("crash_alert_dismiss_btn")
+                        ) {
+                            Text(if (isArabic) "حسناً" else "Close")
+                        }
+                    }
                 )
             }
         }
